@@ -17,12 +17,19 @@ import static com.yakim.middleware.resilio.controlplane.domain.CommandRejected.K
 @Service
 @Profile("local-integration")
 public class PublicationService {
+    /** 与审批提交时的 action 对齐；改名字等于让旧审批单失效，属于有意的破坏性变更。 */
+    public static final String ACTION_CREATE = "release:create";
+    public static final String ACTION_ROLLBACK = "release:rollback";
     private final ReleaseStore store;
     private final LocalIntegration settings;
+    /** 未开启审批时为 null：默认行为与既有发布流程完全一致。 */
+    private final ReleaseApprovalGate approvalGate;
 
-    public PublicationService(ReleaseStore store, LocalIntegration settings) {
+    public PublicationService(ReleaseStore store, LocalIntegration settings,
+                              @org.springframework.lang.Nullable ReleaseApprovalGate approvalGate) {
         this.store = store;
         this.settings = settings;
+        this.approvalGate = approvalGate;
     }
 
     private static void validate(RuleDocument.Scope scope, String key, long expected, String reason) {
@@ -41,8 +48,10 @@ public class PublicationService {
     @Transactional
     public Map<String, Object> create(String key, Create command) {
         validate(command.scope(), key, command.expectedRevision(), command.reason());
-        return publish(key, command.expectedRevision(), command.policy(), command.reason(), "CREATE",
-                RuleCodec.sha256(RuleCodec.write(command)));
+        String commandHash = RuleCodec.sha256(RuleCodec.write(command));
+        // 审批的是这条命令本身（含 expectedRevision 与 body），而不是「准备发一版」。
+        requireApproval(ACTION_CREATE, commandHash);
+        return publish(key, command.expectedRevision(), command.policy(), command.reason(), "CREATE", commandHash);
     }
 
     @Transactional
@@ -50,8 +59,15 @@ public class PublicationService {
         UUID.fromString(sourceId);
         validate(command.scope(), key, command.expectedRevision(), command.reason());
         var source = required(store.release(APP_ID, sourceId));
+        String commandHash = RuleCodec.sha256(sourceId + "\n" + RuleCodec.write(command));
+        requireApproval(ACTION_ROLLBACK, commandHash);
         return publish(key, command.expectedRevision(), RuleCodec.read((String) source.get("payload"), RuleDocument.class),
-                command.reason(), "ROLLBACK", RuleCodec.sha256(sourceId + "\n" + RuleCodec.write(command)));
+                command.reason(), "ROLLBACK", commandHash);
+    }
+
+    /** 审批闸门只在开启时存在；未开启时不检查，也不静默假装检查过。 */
+    private void requireApproval(String action, String payloadHash) {
+        if (approvalGate != null) approvalGate.requireApproved(action, APP_ID, payloadHash);
     }
 
     private Map<String, Object> publish(String key, long expected, RuleDocument policy, String reason, String action, String commandHash) {

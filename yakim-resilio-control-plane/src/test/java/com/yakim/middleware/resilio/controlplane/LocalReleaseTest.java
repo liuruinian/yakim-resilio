@@ -88,7 +88,7 @@ class LocalReleaseTest {
 
     @Test
     void emptyOrIncompleteTargetSetNeverMeansApplied() {
-        var service = new PublicationService(store, settings);
+        var service = new PublicationService(store, settings, null);
         String id = UUID.randomUUID().toString();
         when(store.release(APP_ID, id)).thenReturn(Map.of("id", id, "revision", 1, "checksum", "a".repeat(64), "delivery", "DELIVERED", "expired", false));
         when(store.targets(id)).thenReturn(List.of());
@@ -114,7 +114,7 @@ class LocalReleaseTest {
 
     @Test
     void idempotencyPrecedesVersionConflictAndDifferentContentConflicts() {
-        var service = new PublicationService(store, settings);
+        var service = new PublicationService(store, settings, null);
         var command = new PublicationService.Create(SCOPE, 0, policy(), "测试");
         when(store.lockApplication(APP_ID)).thenReturn(Map.of("initialized", true, "revision", 5L));
         when(store.idempotent(APP_ID, "request-1")).thenReturn(Map.of("id", "id", "revision", 1,
