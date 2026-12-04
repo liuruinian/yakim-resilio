@@ -11,7 +11,11 @@ public enum RejectionCode {
     CONCURRENCY_LIMITED(503),
     CIRCUIT_OPEN(503),
     NO_POLICY(503),
-    POLICY_MISMATCH(503);
+    POLICY_MISMATCH(503),
+    /** 配置了共享配额规则，但请求里没有可识别主体；不匿名回落。 */
+    SUBJECT_MISSING(400),
+    /** 共享配额权威不可用且规则声明为关闭。与「确知额度不足」(429) 区分开。 */
+    SHARED_QUOTA_UNAVAILABLE(503);
 
     private final int httpStatus;
 

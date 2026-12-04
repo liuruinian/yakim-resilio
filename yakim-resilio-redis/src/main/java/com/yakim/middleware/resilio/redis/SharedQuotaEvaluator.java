@@ -1,5 +1,8 @@
 package com.yakim.middleware.resilio.redis;
 
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
+
 /**
  * 阻塞式共享配额客户端：把脚本结果翻译成判定，并负责把权威配置投影进 Redis。
  * 本类不做故障降级，降级由 {@link SharedQuotaGuard} 按规则声明的策略完成。

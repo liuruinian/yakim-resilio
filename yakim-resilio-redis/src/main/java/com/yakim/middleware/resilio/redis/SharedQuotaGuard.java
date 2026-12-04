@@ -1,5 +1,8 @@
 package com.yakim.middleware.resilio.redis;
 
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import org.springframework.dao.DataAccessException;
 
 /**

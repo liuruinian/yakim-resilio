@@ -16,7 +16,7 @@
 | `yakim-resilio-control-plane`       | Spring Boot 3.5.16 控制面：发布事务、Outbox、治理 API、迁移入口       |
 | `yakim-resilio-spring`              | `@Governed` 注解、MVC 拦截器、拒绝映射；不含 Boot                  |
 | `yakim-resilio-spring-boot-starter` | 条件装配、配置元数据、`signed-snapshot` 策略来源                    |
-| `yakim-resilio-adapter`            | 策略来源、拒绝码与结果分类；无 Web 依赖                              |
+| `yakim-resilio-adapter`            | 策略来源、拒绝码与结果分类、共享配额门面（主体判定抽象）；无 Web 与 Redis 依赖 |
 | `yakim-resilio-webflux`            | WebFlux 适配：订阅时准入、每订阅独立 Lease、取消/错误只终结一次           |
 | `yakim-resilio-spring-cloud-gateway` | Gateway 适配：以 routeId 为稳定资源键，路由前非阻塞准入             |
 | `yakim-resilio-spring-cloud-circuitbreaker` | Spring Cloud CircuitBreaker 合约（阻塞/响应式）+ 单一 provider 守卫 |
@@ -41,7 +41,7 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 194 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 17、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 9、共享配额 28、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+现有 210 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 13、共享配额 28、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
 至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
 信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
@@ -242,8 +242,36 @@ QuotaDecision decision = guard.decide(ref, subject);       // Allowed / Limited 
 - **算法标签必须匹配**：状态里记录写入它的算法标签，不一致返回 `ALGORITHM_MIGRATION_REQUIRED`（走故障策略），禁止两种算法混算同一份状态。
 - **三种故障策略显式声明**：`FAIL_CLOSED` / `LOCAL_FALLBACK` / `FAIL_OPEN`，没有默认值；`LOCAL_FALLBACK` 必须给出独立的每实例速率，沿用全局速率等于每实例放大总量。
 - **只用 EVAL 不用 EVALSHA**：脚本全文每次下发，换来「确定只执行一次」；改缓存必须连同 `NOSCRIPT` 重发一起改。
-- **当前未接入入站适配器**：`GovernancePolicySource` 没有 subject 维度，本批交付的是判定引擎与真实 Redis 验收，MVC/WebFlux/Gateway 的 subject 注入属后续工作。
+- **当前已接入 Servlet MVC**：
+  `SharedQuotaInterceptor` 排在本地准入之后（本地已拒绝的请求不再消耗全局额度），主体由
+  `SubjectResolver` 取，默认实现读约定请求头。WebFlux/Gateway 的主体维度尚未接线。
 - **不承诺零超发**：主从切换或故障转移会丢失已确认的扣减，Redis 侧不是强一致的账本。
+
+### MVC 接线配置
+
+```yaml
+resilio:
+  spring:
+    enabled: true
+    shared-quota:
+      enabled: true                       # 默认关闭
+      subject-header: X-Resilio-Subject   # 网关必须剥离并重写该头
+      fail-on-missing-subject: true       # 缺主体则 400，不做匿名回落
+      subject-secret: ${RESILIO_SUBJECT_HMAC:}   # Base64，至少 32 字节
+      fallback: { permits: 1, period: 1s, burst: 1 }   # 仅 LOCAL_FALLBACK 使用
+      rules:
+        - resource: login:sms             # 必须与本地准入解析出的资源键一致
+          environment: prod
+          domain: login
+          quota-id: sms-code
+          failure-policy: FAIL_CLOSED     # 无默认值，必须显式声明
+```
+
+- 规则用**列表 + 显式 `resource` 字段**，不用 `Map<资源键, 规则>`：资源键常含 `:`，而 `:` 在 .properties 里是键值分隔符，会把键截断。
+- 开启 `shared-quota` 但拿不到 `SharedQuotaGate`（例如缺少 Redis 客户端且未自行提供）时**启动失败**，不静默放行。
+- 拒绝码区分：确知额度不足 `429 RATE_LIMITED`；权威不可用且策略关闭 `503 SHARED_QUOTA_UNAVAILABLE`；缺主体 `400 SUBJECT_MISSING`。
+- 自有拒绝（含共享配额超额）在 `afterCompletion` 里记为 `CANCELLED` 而非 `FAILURE`，不会把自己限流算成熔断失败。
+- `LOCAL_FALLBACK` 降级放行时**不会在响应中体现**，接入指标前不要把它当成已受保护。
 
 真实 Redis 验收（K8s 内一次性部署 + 端口转发）：
 

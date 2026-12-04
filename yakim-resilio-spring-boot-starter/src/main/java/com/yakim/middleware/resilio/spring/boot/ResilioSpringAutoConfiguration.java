@@ -38,7 +38,7 @@ public class ResilioSpringAutoConfiguration {
         return new WebMvcConfigurer() {
             @Override
             public void addInterceptors(InterceptorRegistry registry) {
-                registry.addInterceptor(interceptor);
+                registry.addInterceptor(interceptor).order(GovernedInterceptor.ORDER);
             }
 
             @Override

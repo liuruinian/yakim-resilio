@@ -1,4 +1,4 @@
-package com.yakim.middleware.resilio.redis;
+package com.yakim.middleware.resilio.adapter.quota;
 
 import java.util.Locale;
 
@@ -22,18 +22,23 @@ public record SharedQuotaRef(String environment, String domain, String quotaId) 
         }
     }
 
-    /** 无歧义编码，避免用分隔符简单拼接后产生碰撞。 */
-    String canonical() {
+    /** 无歧义编码，避免用分隔符简单拼接后产生碰撞。键派生需要跨包使用。 */
+    public String canonical() {
         return environment.length() + ":" + environment + "|" + domain.length() + ":" + domain
                 + "|" + quotaId.length() + ":" + quotaId;
     }
 
     /** 用于日志与诊断；不包含 subject。 */
-    String displayName() {
+    public String displayName() {
         return environment + "/" + domain + "/" + quotaId;
     }
 
-    String normalizedEnvironment() {
+    public String normalizedEnvironment() {
         return environment.toLowerCase(Locale.ROOT);
+    }
+
+    @Override
+    public String toString() {
+        return displayName();
     }
 }

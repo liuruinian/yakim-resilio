@@ -1,4 +1,4 @@
-package com.yakim.middleware.resilio.redis;
+package com.yakim.middleware.resilio.adapter.quota;
 
 /**
  * Redis 不可用、结果未知或配置不合法时的处理方式。

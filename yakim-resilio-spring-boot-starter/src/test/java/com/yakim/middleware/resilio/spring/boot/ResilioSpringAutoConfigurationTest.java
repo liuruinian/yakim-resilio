@@ -17,16 +17,75 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
 import org.springframework.cloud.client.circuitbreaker.ReactiveCircuitBreakerFactory;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaGate;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRuleSource;
+import com.yakim.middleware.resilio.spring.SharedQuotaInterceptor;
 import com.yakim.middleware.resilio.spring.cloud.circuitbreaker.CircuitBreakerProviderGuard;
 import com.yakim.middleware.resilio.spring.cloud.circuitbreaker.ResilioCircuitBreakerFactory;
 
 class ResilioSpringAutoConfigurationTest {
+    /** properties 策略源要求至少一条本地策略，否则启动期就会拒绝。 */
+    private static final String DEMO_POLICY =
+            "resilio.spring.policies.[demo.request].max-concurrent-calls=4";
+
     @TempDir
     Path temp;
 
     private final WebApplicationContextRunner web = new WebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(ResilioPolicySourceAutoConfiguration.class,
                     ResilioSpringAutoConfiguration.class));
+
+    private final WebApplicationContextRunner quota = new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ResilioPolicySourceAutoConfiguration.class,
+                    ResilioSpringAutoConfiguration.class, ResilioSharedQuotaAutoConfiguration.class));
+
+    @Test
+    void sharedQuotaIsOffByDefault() {
+        quota.run(context -> assertThat(context).doesNotHaveBean(SharedQuotaInterceptor.class));
+    }
+
+    @Test
+    void enablingSharedQuotaWithoutAnyGateFailsStartupInsteadOfAllowingEverything() {
+        // 开启却拿不到 gate：宁可启动失败，也不能静默放行后仍对外声称“已受共享配额保护”。
+        quota.withPropertyValues("resilio.spring.enabled=true", "resilio.spring.shared-quota.enabled=true",
+                        DEMO_POLICY)
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void userProvidedGateIsWiredWithBoundRules() {
+        quota.withPropertyValues(
+                        "resilio.spring.enabled=true",
+                        "resilio.spring.shared-quota.enabled=true",
+                        DEMO_POLICY,
+                        "resilio.spring.shared-quota.rules[0].resource=login:sms",
+                        "resilio.spring.shared-quota.rules[0].environment=prod",
+                        "resilio.spring.shared-quota.rules[0].domain=login",
+                        "resilio.spring.shared-quota.rules[0].quota-id=sms-code",
+                        "resilio.spring.shared-quota.rules[0].failure-policy=FAIL_CLOSED")
+                .withBean(SharedQuotaGate.class, () -> SharedQuotaGate.passthrough())
+                .run(context -> {
+                    assertThat(context).hasSingleBean(SharedQuotaInterceptor.class);
+                    SharedQuotaRuleSource rules = context.getBean(SharedQuotaRuleSource.class);
+                    assertThat(rules.ruleFor("login:sms")).isPresent();
+                    assertThat(rules.ruleFor("login:sms").orElseThrow().ref().quotaId()).isEqualTo("sms-code");
+                    assertThat(rules.ruleFor("other")).isEmpty();
+                });
+    }
+
+    @Test
+    void ruleWithoutFailurePolicyFailsStartup() {
+        quota.withPropertyValues(
+                        "resilio.spring.enabled=true",
+                        "resilio.spring.shared-quota.enabled=true",
+                        DEMO_POLICY,
+                        "resilio.spring.shared-quota.rules[0].resource=login:sms",
+                        "resilio.spring.shared-quota.rules[0].environment=prod",
+                        "resilio.spring.shared-quota.rules[0].domain=login",
+                        "resilio.spring.shared-quota.rules[0].quota-id=sms-code")
+                .withBean(SharedQuotaGate.class, () -> SharedQuotaGate.passthrough())
+                .run(context -> assertThat(context).hasFailed());
+    }
 
     @Test
     void disabledByDefaultRegistersNothing() {

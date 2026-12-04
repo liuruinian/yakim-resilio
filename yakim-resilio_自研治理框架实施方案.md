@@ -1065,13 +1065,61 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 - **控制面未写入共享配额**：`SharedQuotaEvaluator.publish` 已可用并有真实 Redis 验证，但控制面的发布 API / SQL 投影尚未接上，且出站阈值与共享配额配置仍是两条路径。
 - 改算法/改身份需要人工清状态键，尚无自动化迁移工具；`EVALSHA` 脚本缓存与 `NOSCRIPT` 重发未做。
 
+## 第九批（前半）：共享配额的 Servlet MVC 接线
+
+### 范围与取舍
+
+本批只做「判定引擎 → 真实请求」这一段：主体抽取、MVC 拦截器、装配与启动期校验。
+**控制面的配额发布 API 与 SQL 投影尚未实现**，目前配额参数只能由测试或外部工具调用
+`SharedQuotaEvaluator.publish` 写入，所以「谁改阈值」这个闭环还差一半。
+
+### 依赖方向
+
+`QuotaDecision` / `SharedQuotaRef` / `QuotaFailurePolicy` 从 `-redis` 下沉到 `-adapter`，
+新增 `SharedQuotaRule`、`SharedQuotaRuleSource`、`SharedQuotaGate`（均为纯 JDK）。
+否则 `-spring` 为了调 Redis 判定会被迫依赖 `spring-data-redis`，凡是使用 MVC 的项目都要多背一个 Redis 客户端。
+
+### 实现
+
+- `-adapter`：新增 `quota` 包（门面与规则），不引入任何 Web / Redis 类型。
+- `-redis`：`RuleBasedSharedQuotaGate` 按规则自带的故障策略分派到三个 `SharedQuotaGuard`。
+- `-spring`：`SubjectResolver` + `HeaderSubjectResolver`；资源解析抽成 `GovernedResources`，
+  本地准入与共享配额共用同一套解析，避免两道闸保护到不同资源而无人发现。
+- `-spring-boot-starter`：`ResilioSharedQuotaAutoConfiguration`，默认关闭；提供 Redis 实现或由使用方自行提供 `SharedQuotaGate`。
+
+### 关键决策
+
+- **排在本地准入之后**（order 0 vs 10）：本地已拒绝的请求不应再消耗一份全局额度。
+- **自有拒绝不计为依赖失败**：`afterCompletion` 中 `GovernedRejectionException` 记为 `CANCELLED`，
+  否则自己的限流会把自己熔断。
+- **不匿名回落**：配置了规则却取不到主体时直接 `400 SUBJECT_MISSING`，
+  不用 IP 或 anonymous 凑一个主体——那会把总量控制静默降级成来源级限流。
+- **开启但拿不到 gate 就启动失败**：宁可部署失败，也不静默放行后仍对外声称已受保护。
+- **规则用列表而不用 Map**：资源键常含 `:`，而 `:` 在 .properties 里是键值分隔符；
+  已用测试实际复现过 `rules.[login:sms]` 被截断成 `rules.login` 导致绑定失败。
+- **每条规则自带故障策略**：登录防刷用 `FAIL_CLOSED`、普通业务用 `LOCAL_FALLBACK`，因此门面收的是整条规则。
+
+### 验收证据
+
+- 新增 16 项测试：`-spring` 12（无规则不调权威、超出治理范围跳过、主体来源与自定义头、`429` 带重试建议、
+  `503` 不复用额度不足、缺主体拒绝与可显式放宽、路由模板命中、**原始 URI 绝不作为资源键**），
+  starter 4（默认关闭、开启但无 gate 启动失败、规则绑定生效、缺 failure-policy 启动失败）。
+- 全量 210 项测试 BUILD SUCCESS。
+
+### 本批未尽事项
+
+- **控制面发布 API 与 SQL 投影未做**（本批另一半）；目前阈值只能通过代码/工具写入 Redis。
+- **WebFlux 与 Gateway 的主体维度未接线**：`ReactiveSharedQuotaGuard` 已存在，但缺少 `SubjectResolver` 的响应式版本与装配。
+- **降级不可观测**：`LOCAL_FALLBACK` / `FAIL_OPEN` 放行时无指标、无响应头，接入指标前不要当成已受保护。
+- 端到端只有单测证据，尚未用真实 Redis 跑一次「请求 → 拦截器 → Lua」的完整链路。
+
 ## 剩余工作规划（对应 787–790 中尚未完成部分）
 
 按依赖与可验证性排序；每批均要求可独立构建、可单独验收。
 
 | 批次 | 范围 | 主要阻塞/风险 |
 |---|---|---|
-| 第九批 | Redis 共享配额入站接线：`GovernancePolicySource` 的 subject 维度、控制面发布 API 与 SQL 投影、Cluster/主从切换演练 | 需先定 subject 抽取与降级口径；主从切换会丢已确认扣额，不得承诺零超发 |
+| 第九批（后半） | 共享配额闭环：控制面发布 API、SQL 投影（epoch CAS）、WebFlux/Gateway 主体接线、降级指标、真实 Redis 端到端 | 需先定控制面配额归属与审批口径 |
 | 第十批 | 控制面正式安全与治理：OIDC 登录、RBAC、审批、SQL 审计导出、机器身份 | 需可用 OIDC issuer；本机只能用测试 IdP，不能声称为生产安全 |
 | 第十一批 | 管理台（8 类页面） | 工作量大；需与后端 API 同步交付，不能只交静态页 |
 | 第十二批 | 性能与长稳：jcstress/Lincheck、JMH、k6、24h 长稳、正式 Helm/HA | 需固定硬件与压测口径；24h 长稳无法在单次会话内完成 |

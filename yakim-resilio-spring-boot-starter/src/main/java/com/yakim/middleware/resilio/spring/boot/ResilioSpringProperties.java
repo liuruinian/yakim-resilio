@@ -1,5 +1,9 @@
 package com.yakim.middleware.resilio.spring.boot;
 
+import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRuleSource;
 import com.yakim.middleware.resilio.core.CircuitPolicy;
 import com.yakim.middleware.resilio.core.LocalGuard;
 import com.yakim.middleware.resilio.core.LocalPolicy;
@@ -35,6 +39,7 @@ public class ResilioSpringProperties {
     private Mvc mvc = new Mvc();
     private Reactive reactive = new Reactive();
     private Gateway gateway = new Gateway();
+    private SharedQuota sharedQuota = new SharedQuota();
     private Map<String, Policy> policies = new LinkedHashMap<>();
 
     /**
@@ -102,6 +107,14 @@ public class ResilioSpringProperties {
         this.policies = policies;
     }
 
+    public SharedQuota getSharedQuota() {
+        return sharedQuota;
+    }
+
+    public void setSharedQuota(SharedQuota sharedQuota) {
+        this.sharedQuota = sharedQuota;
+    }
+
     public enum PolicySource {PROPERTIES, SIGNED_SNAPSHOT}
 
     public static class Mvc {
@@ -155,6 +168,185 @@ public class ResilioSpringProperties {
 
         public void setRouteResources(Map<String, String> routeResources) {
             this.routeResources = routeResources;
+        }
+    }
+
+    /**
+     * 主体级跨 Pod 共享配额。阈值不在配置里：权威参数由 Redis 配置键承载，
+     * 这里只声明「哪些资源受保护、主体从哪里取、权威不可用时怎么办」。
+     * 启用但无法构建 gate（例如缺少 Redis 客户端或对方未提供）时启动失败，不静默放弃保护。
+     */
+    public static class SharedQuota {
+        private boolean enabled;
+        /** 主体请求头；只有网关已剥离并重写该头时才安全。 */
+        private String subjectHeader = "X-Resilio-Subject";
+        /** 配置了规则却取不到主体时：true 拒绝（400），false 放行并放弃保护。 */
+        private boolean failOnMissingSubject = true;
+        /** 主体摘要的 HMAC 密钥（Base64，至少 32 字节）；轮换会使全量主体新开桶。 */
+        private String subjectSecret;
+        private Fallback fallback = new Fallback();
+        /**
+         * 规则列表。刻意不用 {@code Map<资源键, 规则>}：资源键常含 {@code :}，
+         * 而 {@code :} 在 .properties 里是键值分隔符，会导致绑定被截断。
+         */
+        private List<QuotaRule> rules = new ArrayList<>();
+
+        public SharedQuotaRuleSource toRuleSource() {
+            Map<String, SharedQuotaRule> built = new LinkedHashMap<>();
+            for (QuotaRule rule : rules) {
+                String resourceKey = rule.requireResourceKey();
+                if (built.put(resourceKey, rule.toRule(resourceKey)) != null) {
+                    throw new IllegalStateException("资源 " + resourceKey + " 配置了重复的共享配额规则");
+                }
+            }
+            return SharedQuotaRuleSource.of(built);
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getSubjectHeader() {
+            return subjectHeader;
+        }
+
+        public void setSubjectHeader(String subjectHeader) {
+            this.subjectHeader = subjectHeader;
+        }
+
+        public boolean isFailOnMissingSubject() {
+            return failOnMissingSubject;
+        }
+
+        public void setFailOnMissingSubject(boolean failOnMissingSubject) {
+            this.failOnMissingSubject = failOnMissingSubject;
+        }
+
+        public String getSubjectSecret() {
+            return subjectSecret;
+        }
+
+        public void setSubjectSecret(String subjectSecret) {
+            this.subjectSecret = subjectSecret;
+        }
+
+        public Fallback getFallback() {
+            return fallback;
+        }
+
+        public void setFallback(Fallback fallback) {
+            this.fallback = fallback;
+        }
+
+        public List<QuotaRule> getRules() {
+            return rules;
+        }
+
+        public void setRules(List<QuotaRule> rules) {
+            this.rules = rules;
+        }
+    }
+
+    public static class QuotaRule {
+        /** 必须与本地准入解析出的资源键一致，否则这道闸永远不会命中。 */
+        private String resource;
+        private String environment;
+        private String domain;
+        private String quotaId;
+        /** 必须显式声明，没有默认值：普通业务与登录防刷的要求相反。 */
+        private QuotaFailurePolicy failurePolicy;
+
+        String requireResourceKey() {
+            if (resource == null || resource.isBlank()) {
+                throw new IllegalStateException("共享配额规则缺少 resource");
+            }
+            return resource;
+        }
+
+        SharedQuotaRule toRule(String resourceKey) {
+            if (failurePolicy == null) {
+                throw new IllegalStateException("资源 " + resourceKey + " 的共享配额规则缺少 failure-policy");
+            }
+            return new SharedQuotaRule(new SharedQuotaRef(environment, domain, quotaId), failurePolicy);
+        }
+
+        public String getResource() {
+            return resource;
+        }
+
+        public void setResource(String resource) {
+            this.resource = resource;
+        }
+
+        public String getEnvironment() {
+            return environment;
+        }
+
+        public void setEnvironment(String environment) {
+            this.environment = environment;
+        }
+
+        public String getDomain() {
+            return domain;
+        }
+
+        public void setDomain(String domain) {
+            this.domain = domain;
+        }
+
+        public String getQuotaId() {
+            return quotaId;
+        }
+
+        public void setQuotaId(String quotaId) {
+            this.quotaId = quotaId;
+        }
+
+        public QuotaFailurePolicy getFailurePolicy() {
+            return failurePolicy;
+        }
+
+        public void setFailurePolicy(QuotaFailurePolicy failurePolicy) {
+            this.failurePolicy = failurePolicy;
+        }
+    }
+
+    /** LOCAL_FALLBACK 的每实例保底速率；默认值刻意很保守，不是共享速率的替代品。 */
+    public static class Fallback {
+        private long permits = 1;
+        private Duration period = Duration.ofSeconds(1);
+        private int burst = 1;
+
+        public RateLimit toRateLimit() {
+            return new RateLimit(permits, period, burst);
+        }
+
+        public long getPermits() {
+            return permits;
+        }
+
+        public void setPermits(long permits) {
+            this.permits = permits;
+        }
+
+        public Duration getPeriod() {
+            return period;
+        }
+
+        public void setPeriod(Duration period) {
+            this.period = period;
+        }
+
+        public int getBurst() {
+            return burst;
+        }
+
+        public void setBurst(int burst) {
+            this.burst = burst;
         }
     }
 

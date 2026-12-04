@@ -1,5 +1,6 @@
 package com.yakim.middleware.resilio.redis;
 
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;

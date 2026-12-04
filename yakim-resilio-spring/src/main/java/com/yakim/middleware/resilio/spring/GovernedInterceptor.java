@@ -5,16 +5,14 @@ import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Lease;
+import com.yakim.middleware.resilio.core.Outcome;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.util.Map;
 import java.util.Optional;
 
-import org.springframework.util.AntPathMatcher;
-import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.AsyncHandlerInterceptor;
-import org.springframework.web.servlet.HandlerMapping;
 
 /**
  * Servlet 入站准入。请求进入处理器前取额，处理器结束后按结果完成，业务至多执行一次。
@@ -28,17 +26,18 @@ import org.springframework.web.servlet.HandlerMapping;
  * 本适配器不做跨请求重试，也不把拒绝或异常转换成业务侧可自动重放的信号。
  */
 public final class GovernedInterceptor implements AsyncHandlerInterceptor {
+    /** 本地准入排在共享配额之前：本地已拒绝的请求不应再消耗全局额度。 */
+    public static final int ORDER = 0;
     private static final String LEASE_ATTRIBUTE = GovernedInterceptor.class.getName() + ".lease";
     private final GovernancePolicySource source;
     private final boolean failOnMissingPolicy;
-    private final Map<String, String> routeResources;
-    private final AntPathMatcher matcher = new AntPathMatcher();
+    private final GovernedResources resources;
 
     public GovernedInterceptor(GovernancePolicySource source, boolean failOnMissingPolicy,
                                Map<String, String> routeResources) {
         this.source = source;
         this.failOnMissingPolicy = failOnMissingPolicy;
-        this.routeResources = Map.copyOf(routeResources);
+        this.resources = new GovernedResources(routeResources);
     }
 
     @Override
@@ -47,7 +46,7 @@ public final class GovernedInterceptor implements AsyncHandlerInterceptor {
             // 异步再分派：本次不是新调用，复用首次准入。
             return true;
         }
-        Resolution resolution = resolve(request, handler);
+        GovernedResources.Match resolution = resources.resolve(request, handler).orElse(null);
         if (resolution == null) return true;
 
         if (resolution.expectedPolicyId() != null) {
@@ -77,36 +76,16 @@ public final class GovernedInterceptor implements AsyncHandlerInterceptor {
         Object value = request.getAttribute(LEASE_ATTRIBUTE);
         if (!(value instanceof Lease lease)) return;
         request.removeAttribute(LEASE_ATTRIBUTE);
-        lease.complete(AdmissionResults.classify(response.getStatus(), ex));
+        // 自有拒绝（如共享配额超额）不是依赖失败，不能计入熔断统计。
+        Outcome outcome = ex instanceof GovernedRejectionException
+                ? Outcome.CANCELLED
+                : AdmissionResults.classify(response.getStatus(), ex);
+        lease.complete(outcome);
     }
 
     @Override
     public void afterConcurrentHandlingStarted(HttpServletRequest request, HttpServletResponse response,
                                                Object handler) {
         // 请求转异步：占用持续到真实终止，此处不释放。
-    }
-
-    private Resolution resolve(HttpServletRequest request, Object handler) {
-        if (handler instanceof HandlerMethod method) {
-            Governed declared = method.getMethodAnnotation(Governed.class);
-            if (declared == null) declared = method.getBeanType().getAnnotation(Governed.class);
-            if (declared != null) {
-                if (declared.resource().isBlank()) throw new IllegalStateException("@Governed.resource 不能为空");
-                return new Resolution(declared.resource(), declared.policyId().isBlank() ? null : declared.policyId());
-            }
-        }
-        if (routeResources.isEmpty()) return null;
-        Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
-        if (!(pattern instanceof String template) || template.isEmpty()) return null;
-        String direct = routeResources.get(template);
-        if (direct != null) return new Resolution(direct, null);
-        for (Map.Entry<String, String> entry : routeResources.entrySet()) {
-            // 只与路由模板比较，绝不用原始 URI，避免把订单号等高基数路径登记成资源。
-            if (matcher.match(entry.getKey(), template)) return new Resolution(entry.getValue(), null);
-        }
-        return null;
-    }
-
-    private record Resolution(String resourceKey, String expectedPolicyId) {
     }
 }

@@ -1,5 +1,8 @@
 package com.yakim.middleware.resilio.redis;
 
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.core.GcraLimiter;
 import com.yakim.middleware.resilio.core.NanoClock;
 import com.yakim.middleware.resilio.core.RateLimit;
