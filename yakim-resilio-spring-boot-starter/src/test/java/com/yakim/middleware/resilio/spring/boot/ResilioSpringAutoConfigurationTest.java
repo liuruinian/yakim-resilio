@@ -2,9 +2,14 @@ package com.yakim.middleware.resilio.spring.boot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.yakim.middleware.resilio.core.NanoClock;
+import com.yakim.middleware.resilio.rule.nacos.SignedPolicyRuntime;
+import com.yakim.middleware.resilio.rule.protocol.RuleDocument;
 import com.yakim.middleware.resilio.spring.GovernancePolicySource;
 import com.yakim.middleware.resilio.spring.GovernedInterceptor;
+import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -12,6 +17,9 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 class ResilioSpringAutoConfigurationTest {
+    @TempDir
+    Path temp;
+
     private final WebApplicationContextRunner web = new WebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(ResilioSpringAutoConfiguration.class));
 
@@ -71,12 +79,25 @@ class ResilioSpringAutoConfigurationTest {
     }
 
     @Test
-    void signedSnapshotSourceRequiresRuntimeAndResourceKey() {
+    void signedSnapshotSourceRequiresRuntime() {
         web.withPropertyValues("resilio.spring.enabled=true", "resilio.spring.policy-source=signed-snapshot")
                 .run(context -> assertThat(context).hasFailed());
-        web.withPropertyValues("resilio.spring.enabled=true", "resilio.spring.policy-source=signed-snapshot",
-                        "resilio.spring.snapshot.resource-key=demo.request")
-                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void signedSnapshotSourceAssemblesAndExposesSnapshotResources() throws Exception {
+        var runtime = new SignedPolicyRuntime(new RuleDocument.Scope("local", "integration", "demo-local"),
+                java.util.Map.of("k", java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPublic()),
+                temp.resolve("last-good.json"), 0, NanoClock.system());
+        web.withBean(SignedPolicyRuntime.class, () -> runtime)
+                .withPropertyValues("resilio.spring.enabled=true", "resilio.spring.policy-source=signed-snapshot")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(GovernancePolicySource.class);
+                    var source = context.getBean(GovernancePolicySource.class);
+                    assertThat(source.revision()).isEqualTo(-1);
+                    // 尚无已验签快照：不得静默放行。
+                    assertThat(source.acquire("demo.request")).isEmpty();
+                });
     }
 
     @Test

@@ -23,9 +23,22 @@ class SignedPolicyRuntimeTest {
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
     }
 
+    private static final String RESOURCE = "demo.request";
+
     private RuleDocument policy(int concurrency) {
-        return new RuleDocument(List.of(new RuleDocument.Resource("demo.request", "p", "LOCAL", concurrency,
+        return new RuleDocument(List.of(new RuleDocument.Resource(RESOURCE, "p", "LOCAL", concurrency,
                 List.of(new RuleDocument.Rate("r", 1, 1_000_000_000, 1)), null)));
+    }
+
+    private RuleDocument multi(String... resources) {
+        return new RuleDocument(java.util.Arrays.stream(resources)
+                .map(key -> new RuleDocument.Resource(key, "p", "LOCAL", 2,
+                        List.of(new RuleDocument.Rate("r", 1, 1_000_000_000, 1)), null))
+                .toList());
+    }
+
+    private String signed(long revision, RuleDocument document) {
+        return RuleCodec.write(RuleCodec.sign(scope, revision, document, "key", keys.getPrivate()));
     }
 
     private String wire(long revision, int concurrency) {
@@ -41,13 +54,13 @@ class SignedPolicyRuntimeTest {
         var runtime = runtime(temp.resolve("last-good"), 0, new AtomicLong());
         String first = wire(100, 2);
         assertEquals("APPLIED", runtime.apply(first).result());
-        var lease = assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire()).lease();
+        var lease = assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire(RESOURCE)).lease();
         lease.close();
         for (int i = 0; i < 20; i++) assertEquals(0, runtime.apply(first).localRevision());
-        assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire());
+        assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire(RESOURCE));
         assertEquals(1, runtime.apply(wire(200, 1)).localRevision());
         assertEquals(200, runtime.view().revision());
-        assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire());
+        assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire(RESOURCE));
     }
 
     @Test
@@ -68,12 +81,13 @@ class SignedPolicyRuntimeTest {
         var runtime = runtime(temp.resolve("last-good"), 0, new AtomicLong());
         runtime.apply(wire(1, 2));
         assertEquals("INVALID_SIGNATURE", runtime.apply(wire(2, 2).replace("\"revision\":2", "\"revision\":3")).reason());
-        var other = new RuleDocument(List.of(new RuleDocument.Resource("other.resource", "p", "LOCAL", 2,
+        // 同一资源内改 policyId 仍是身份迁移，必须拒绝；换资源键属于删旧增新，由快照层处理。
+        var renamed = new RuleDocument(List.of(new RuleDocument.Resource(RESOURCE, "another-policy", "LOCAL", 2,
                 List.of(new RuleDocument.Rate("r", 1, 1_000_000_000, 1)), null)));
-        String changed = RuleCodec.write(RuleCodec.sign(scope, 2, other, "key", keys.getPrivate()));
-        assertEquals("UNSUPPORTED_CHANGE", runtime.apply(changed).reason());
+        assertEquals("UNSUPPORTED_CHANGE", runtime.apply(signed(2, renamed)).reason());
         assertEquals(1, runtime.view().revision());
         assertEquals(0, runtime.view().localRevision());
+        assertEquals(Set.of(RESOURCE), runtime.resourceKeys());
     }
 
     @Test
@@ -82,7 +96,7 @@ class SignedPolicyRuntimeTest {
         var clock = new AtomicLong();
         var original = runtime(cache, 2, clock);
         assertFalse(original.view().ready());
-        assertThrows(IllegalStateException.class, original::tryAcquire);
+        assertThrows(IllegalStateException.class, () -> original.tryAcquire(RESOURCE));
         assertEquals("STALE_REVISION", original.apply(wire(1, 2)).reason());
         original.apply(wire(2, 2));
         assertTrue(original.view().ready());
@@ -113,6 +127,66 @@ class SignedPolicyRuntimeTest {
         assertEquals(1, runtime.view().localRevision());
         runtime.apply(wire(2, 1));
         assertEquals(1, runtime.view().localRevision());
+    }
+
+    @Test
+    void multiResourceSnapshotAppliesAllResourcesInOneRevision() {
+        var runtime = runtime(temp.resolve("last-good"), 0, new AtomicLong());
+        assertEquals("APPLIED", runtime.apply(signed(5, multi("a.first", "b.second", "c.third"))).result());
+        assertEquals(3, runtime.view().resourceCount());
+        assertEquals(Set.of("a.first", "b.second", "c.third"), runtime.resourceKeys());
+        assertEquals(0, runtime.view().localRevision());
+        for (String key : runtime.resourceKeys()) {
+            assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire(key));
+        }
+        assertThrows(IllegalStateException.class, () -> runtime.tryAcquire("d.unknown"));
+    }
+
+    @Test
+    void oneResourceOverflowRejectsWholeSnapshotAndKeepsBothUntouched() {
+        var runtime = runtime(temp.resolve("last-good"), 0, new AtomicLong());
+        var initial = new RuleDocument(List.of(
+                new RuleDocument.Resource("a.first", "p", "LOCAL", 2, List.of(), null),
+                new RuleDocument.Resource("b.second", "p", "LOCAL", 2,
+                        List.of(new RuleDocument.Rate("r", 1, 1, 4)), null)));
+        assertEquals("APPLIED", runtime.apply(signed(1, initial)).result());
+        for (int i = 0; i < 4; i++) {
+            assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire("b.second")).lease().close();
+        }
+        var overflow = new RuleDocument(List.of(
+                new RuleDocument.Resource("a.first", "p", "LOCAL", 3, List.of(), null),
+                new RuleDocument.Resource("b.second", "p", "LOCAL", 2,
+                        List.of(new RuleDocument.Rate("r", 1, Long.MAX_VALUE / 8, 1)), null)));
+        var result = runtime.apply(signed(2, overflow));
+        assertEquals("REJECTED", result.result());
+        assertEquals("DEBT_OVERFLOW", result.reason());
+        assertEquals(1, runtime.view().revision());
+        // a.first 的并发上限仍为旧值 2：第三次准入被拒。
+        var first = assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire("a.first")).lease();
+        var second = assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire("a.first")).lease();
+        assertEquals(Admission.Reason.CONCURRENCY_LIMITED,
+                assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire("a.first")).reason());
+        first.close();
+        second.close();
+        // b.second 仍是旧规则，第五次被速率规则拒绝。
+        assertEquals(Admission.Reason.RATE_LIMITED,
+                assertInstanceOf(Admission.Rejected.class, runtime.tryAcquire("b.second")).reason());
+    }
+
+    @Test
+    void removedResourceStopsServingButInFlightLeaseStillCompletes() {
+        var runtime = runtime(temp.resolve("last-good"), 0, new AtomicLong());
+        assertEquals("APPLIED", runtime.apply(signed(1, multi("a.first", "b.second"))).result());
+        var inFlight = assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire("a.first")).lease();
+        assertEquals("APPLIED", runtime.apply(signed(2, multi("b.second"))).result());
+        assertEquals(Set.of("b.second"), runtime.resourceKeys());
+        assertThrows(IllegalStateException.class, () -> runtime.tryAcquire("a.first"));
+        // 已持有的 Lease 指向旧 Guard，仍能正常完成，不会泄漏或重复释放。
+        assertTrue(inFlight.complete(Outcome.SUCCESS));
+        assertFalse(inFlight.complete(Outcome.FAILURE));
+        assertEquals("APPLIED", runtime.apply(signed(3, multi("a.first", "b.second"))).result());
+        assertEquals(Set.of("a.first", "b.second"), runtime.resourceKeys());
+        assertInstanceOf(Admission.Allowed.class, runtime.tryAcquire("a.first"));
     }
 
     @Test

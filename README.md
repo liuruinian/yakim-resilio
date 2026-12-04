@@ -9,7 +9,7 @@
 | 模块                                  | 当前内容                                                 |
 |-------------------------------------|------------------------------------------------------|
 | `yakim-resilio-bom`                 | SDK 制品版本管理，不覆盖宿主 Spring 版本                           |
-| `yakim-resilio-core`                | 纯 JDK GCRA、COUNT/TIME 熔断、并发隔离、多规则 AND、Lease 与本地参数热更新 |
+| `yakim-resilio-core`                | 纯 JDK GCRA、COUNT/TIME 熔断、并发隔离、多规则 AND、Lease、参数热更新与两阶段提交 |
 | `yakim-resilio-testkit`             | 虚拟时钟、确定性与并发测试                                        |
 | `yakim-resilio-rule-protocol`       | 严格 JSON、Ed25519 签名信封、SDK 消息；Jackson 不进入 core         |
 | `yakim-resilio-rule-nacos`          | Nacos 订阅、验签、last-good、注册/心跳/ACK 客户端                  |
@@ -36,10 +36,10 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 108 项测试（SDK 66、协议 5、SDK 运行时 6、Spring 适配 23、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
-至多一次完成、参数更新冲突/溢出回退、签名信封篡改拒绝、last-good 恢复、ACK 身份与目标校验，以及 MVC 准入生命周期（业务至多一次、4xx
-不计失败、异步再分派不重复取额、显式声明缺策略时拒绝）。本地 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含
-Java 17/21 SDK 构建和 Java 17 控制面构建。
+现有 119 项测试（SDK 70、协议 8、SDK 运行时 9、Spring 适配 24、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2 信封兼容、last-good 恢复、ACK 身份与目标校验，以及 MVC
+准入生命周期（业务至多一次、4xx 不计失败、异步再分派不重复取额、显式声明缺策略时拒绝）。本地 Java 17.0.16、21.0.10
+均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
 
 可选覆盖率检查（不增加 core 运行依赖）：
 
@@ -117,8 +117,6 @@ resilio:
     enabled: true                       # 显式开关，默认 false
     policy-source: signed-snapshot      # properties | signed-snapshot
     fail-on-missing-policy: true        # 显式声明的资源无策略时拒绝
-    snapshot:
-      resource-key: demo.request
     mvc:
       enabled: true
       route-resources:
@@ -150,6 +148,7 @@ public String demo(@PathVariable long id) { ... }
 - 拒绝映射：`RATE_LIMITED` → 429 + `Retry-After`；`CONCURRENCY_LIMITED`/`CIRCUIT_OPEN`/`NO_POLICY`/`POLICY_MISMATCH` →
   503。响应体只有稳定原因码，不含规则、资源键或堆栈。
 - 不使用 AOP，因此无自调用、private/final 方法与代理失效问题；非 MVC 代码直接使用 `LocalGuard`。
+- `signed-snapshot` 不需要单一 `resource-key`：可用资源集合完全由当前已验签快照决定，快照增删资源后自动生效。
 - 显式声明治理但无有效策略时默认拒绝（`fail-on-missing-policy=false` 可改为放行并放弃保护）。
 - `properties` 策略源仅用于本地/应急；生产日常规则应使用 `signed-snapshot`，避免出现第二个规则管理入口。
 

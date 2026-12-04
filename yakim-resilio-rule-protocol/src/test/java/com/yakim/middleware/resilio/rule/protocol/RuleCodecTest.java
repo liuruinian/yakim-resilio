@@ -34,11 +34,12 @@ class RuleCodecTest {
         var trusted = Map.of("key-1", keys.getPublic(), "key-2", keys.getPublic());
         for (String forged : List.of(wire.replace("\"revision\":41", "\"revision\":42"),
                 wire.replace("\"keyId\":\"key-1\"", "\"keyId\":\"key-2\""),
-                wire.replace("[\"local.single.v1\"]", "[]"))) {
+                // 追加一个本 SDK 已知的能力，不会触发能力前置检查，只能由签名验证拦住。
+                wire.replace("[\"local.multi.v1\"]", "[\"local.multi.v1\",\"local.single.v1\"]"))) {
             assertEquals(RuleCodec.Reason.INVALID_SIGNATURE,
                     assertThrows(RuleCodec.Rejected.class, () -> RuleCodec.verify(forged, scope, trusted)).reason());
         }
-        var changed = new RuleEnvelope(1, scope, 41, envelope.minCapabilities(), "key-1",
+        var changed = new RuleEnvelope(2, scope, 41, envelope.minCapabilities(), "key-1",
                 Base64.getEncoder().encodeToString("{}".getBytes()), envelope.checksum(), envelope.signatureBase64());
         assertEquals(RuleCodec.Reason.HASH_MISMATCH,
                 assertThrows(RuleCodec.Rejected.class, () -> RuleCodec.verify(RuleCodec.write(changed), scope, trusted)).reason());
@@ -53,9 +54,49 @@ class RuleCodecTest {
         assertEquals(RuleCodec.Reason.UNKNOWN_KEY, assertThrows(RuleCodec.Rejected.class,
                 () -> RuleCodec.verify(wire, scope, Map.of())).reason());
         assertEquals(RuleCodec.Reason.UNSUPPORTED_SCHEMA, assertThrows(RuleCodec.Rejected.class,
-                () -> RuleCodec.verify(wire.replace("\"schemaVersion\":1", "\"schemaVersion\":2"), scope, Map.of("key-1", keys.getPublic()))).reason());
+                () -> RuleCodec.verify(wire.replace("\"schemaVersion\":2", "\"schemaVersion\":3"), scope, Map.of("key-1", keys.getPublic()))).reason());
         assertEquals(RuleCodec.Reason.UNSUPPORTED_CAPABILITY, assertThrows(RuleCodec.Rejected.class,
-                () -> RuleCodec.verify(wire.replace("local.single.v1", "redis.shared.v1"), scope, Map.of("key-1", keys.getPublic()))).reason());
+                () -> RuleCodec.verify(wire.replace("local.multi.v1", "redis.shared.v1"), scope, Map.of("key-1", keys.getPublic()))).reason());
+    }
+
+    @Test void v1SingleResourceEnvelopesRemainVerifiable() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var v1 = RuleCodec.sign(1, scope, 7, policy(), "key-1", keys.getPrivate());
+        assertEquals(1, v1.schemaVersion());
+        assertEquals(List.of(RuleCodec.CAPABILITY), v1.minCapabilities());
+        var verified = RuleCodec.verify(RuleCodec.write(v1), scope, Map.of("key-1", keys.getPublic()));
+        assertEquals(policy(), verified.document());
+        // v1 不能承载多资源快照。
+        assertThrows(IllegalArgumentException.class, () -> RuleCodec.sign(1, scope, 1,
+                new RuleDocument(List.of(resource("a"), resource("b"))), "key-1", keys.getPrivate()));
+    }
+
+    @Test void v2CapabilityIsRequiredForMultiResourceSnapshot() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var multi = new RuleDocument(List.of(resource("a.one"), resource("b.two")));
+        var envelope = RuleCodec.sign(scope, 3, multi, "key-1", keys.getPrivate());
+        assertEquals(2, envelope.schemaVersion());
+        assertEquals(2, RuleCodec.verify(RuleCodec.write(envelope), scope,
+                Map.of("key-1", keys.getPublic())).document().compileAll().size());
+        // 声明为单资源能力时拒绘多资源快照。
+        var downgraded = new RuleEnvelope(2, scope, 3, List.of(RuleCodec.CAPABILITY), "key-1",
+                envelope.payloadBase64(), envelope.checksum(), envelope.signatureBase64());
+        assertEquals(RuleCodec.Reason.UNSUPPORTED_CAPABILITY, assertThrows(RuleCodec.Rejected.class,
+                () -> RuleCodec.verify(RuleCodec.write(downgraded), scope, Map.of("key-1", keys.getPublic()))).reason());
+    }
+
+    @Test void duplicateResourceKeyAndTooManyResourcesAreRejected() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new RuleDocument(List.of(resource("same"), resource("same"))));
+        assertThrows(IllegalArgumentException.class, () -> new RuleDocument(List.of()));
+        var many = new java.util.ArrayList<RuleDocument.Resource>();
+        for (int i = 0; i <= RuleDocument.MAX_RESOURCES; i++) many.add(resource("r" + i));
+        assertThrows(IllegalArgumentException.class, () -> new RuleDocument(many));
+    }
+
+    private static RuleDocument.Resource resource(String key) {
+        return new RuleDocument.Resource(key, "p", "LOCAL", 2,
+                List.of(new RuleDocument.Rate("rate", 1, 1_000_000_000, 1)), null);
     }
 
     @Test

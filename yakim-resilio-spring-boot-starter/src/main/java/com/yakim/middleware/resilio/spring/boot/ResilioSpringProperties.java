@@ -33,7 +33,6 @@ public class ResilioSpringProperties {
      */
     private boolean failOnMissingPolicy = true;
     private Mvc mvc = new Mvc();
-    private Snapshot snapshot = new Snapshot();
     private Map<String, Policy> policies = new LinkedHashMap<>();
 
     /**
@@ -77,14 +76,6 @@ public class ResilioSpringProperties {
         this.mvc = mvc;
     }
 
-    public Snapshot getSnapshot() {
-        return snapshot;
-    }
-
-    public void setSnapshot(Snapshot snapshot) {
-        this.snapshot = snapshot;
-    }
-
     public Map<String, Policy> getPolicies() {
         return policies;
     }
@@ -116,21 +107,6 @@ public class ResilioSpringProperties {
 
         public void setRouteResources(Map<String, String> routeResources) {
             this.routeResources = routeResources;
-        }
-    }
-
-    public static class Snapshot {
-        /**
-         * 快照中的唯一资源键；与 @Governed 声明或路由映射必须一致。
-         */
-        private String resourceKey;
-
-        public String getResourceKey() {
-            return resourceKey;
-        }
-
-        public void setResourceKey(String resourceKey) {
-            this.resourceKey = resourceKey;
         }
     }
 

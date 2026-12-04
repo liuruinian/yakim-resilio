@@ -171,15 +171,13 @@ class PolicyUpdateTest {
     }
 
     @Test
-    void rejectsIdentityChangesRuleChangesAndCircuitToggling() {
+    void rejectsResourceKeyPolicyIdAndCircuitToggling() {
         var p = ratePolicy(10, 1, 1);
         var guard = new LocalGuard(p, new ManualClock(0));
         var initial = guard.snapshot();
         var candidates = List.of(
                 new LocalPolicy("other", "policy", 1, p.rateRules()),
                 new LocalPolicy("route", "other", 1, p.rateRules()),
-                new LocalPolicy("route", "policy", 1, List.of()),
-                new LocalPolicy("route", "policy", 1, List.of(new LocalPolicy.RateRule("other", p.rateRules().get(0).limit()))),
                 new LocalPolicy("route", "policy", 1, p.rateRules(), count(1, 1, 10_000, 1)));
         for (LocalPolicy next : candidates) {
             assertEquals(UNSUPPORTED_CHANGE, guard.update(0, next).status());
@@ -187,11 +185,73 @@ class PolicyUpdateTest {
         }
         var enabled = guard(count(1, 1, 10_000, 1), new ManualClock(0));
         assertEquals(UNSUPPORTED_CHANGE, enabled.update(0, new LocalPolicy("route", "policy", 16, List.of())).status());
-        var a = new LocalPolicy.RateRule("a", new RateLimit(1, ns(1), 1));
-        var b = new LocalPolicy.RateRule("b", new RateLimit(1, ns(1), 1));
-        var ordered = new LocalGuard(new LocalPolicy("route", "policy", 1, List.of(a, b)), new ManualClock(0));
-        assertEquals(UNSUPPORTED_CHANGE,
-                ordered.update(0, new LocalPolicy("route", "policy", 1, List.of(b, a))).status());
+    }
+
+    @Test
+    void rateRulesMayBeAddedRemovedAndReordered() {
+        var clock = new ManualClock(0);
+        var guard = new LocalGuard(new LocalPolicy("route", "policy", 4, List.of()), clock);
+        // 无速率规则时可连续准入。
+        lease(guard).close();
+        lease(guard).close();
+        var single = new LocalPolicy("route", "policy", 4,
+                List.of(new LocalPolicy.RateRule("r", new RateLimit(1, ns(10), 1))));
+        assertEquals(APPLIED, guard.update(0, single).status());
+        lease(guard).close();
+        // 新增规则满桶起步，用完即受限制。
+        assertEquals(10, waitNanos(guard));
+        var reordered = new LocalPolicy("route", "policy", 4, List.of(
+                new LocalPolicy.RateRule("s", new RateLimit(1, ns(5), 1)),
+                new LocalPolicy.RateRule("r", new RateLimit(1, ns(10), 1))));
+        assertEquals(APPLIED, guard.update(1, reordered).status());
+        var rejection = assertInstanceOf(Admission.Rejected.class, guard.tryAcquire());
+        // 按 policyId 匹配：r 的债务被保留并命中拒绝；s 是新规则，本次满桶起步并被消耗。
+        assertEquals("r", rejection.policyId());
+        // 删除全部规则后不再受速率限制。
+        assertEquals(APPLIED, guard.update(2, new LocalPolicy("route", "policy", 4, List.of())).status());
+        lease(guard).close();
+        lease(guard).close();
+    }
+
+    @Test
+    void stagingDoesNotChangeStateUntilCommit() {
+        var guard = new LocalGuard(ratePolicy(10, 1, 1), new ManualClock(0));
+        lease(guard).close();
+        var stage = guard.stage(0, ratePolicy(10, 2, 1));
+        assertInstanceOf(LocalGuard.Stage.Ready.class, stage);
+        assertEquals(0, guard.snapshot().revision());
+        assertEquals(1, guard.policy().rateRules().get(0).limit().burst());
+        assertInstanceOf(Admission.Rejected.class, guard.tryAcquire());
+        var staged = ((LocalGuard.Stage.Ready) stage).staged();
+        assertEquals(1, guard.commit(staged));
+        assertEquals(1, guard.snapshot().revision());
+        assertEquals(2, guard.policy().rateRules().get(0).limit().burst());
+        lease(guard).close();
+    }
+
+    @Test
+    void commitAllAppliesEveryGuardAndReportsRevisions() {
+        var a = new LocalGuard(new LocalPolicy("a", "p", 1, List.of()), new ManualClock(0));
+        var b = new LocalGuard(new LocalPolicy("b", "p", 1, List.of()), new ManualClock(0));
+        var sa = ((LocalGuard.Stage.Ready) a.stage(0, new LocalPolicy("a", "p", 2, List.of()))).staged();
+        var sb = ((LocalGuard.Stage.Ready) b.stage(0, new LocalPolicy("b", "p", 3, List.of()))).staged();
+        var revisions = LocalGuard.commitAll(List.of(sa, sb));
+        assertEquals(1L, revisions.get("a"));
+        assertEquals(1L, revisions.get("b"));
+        assertEquals(2, a.policy().maxConcurrentCalls());
+        assertEquals(3, b.policy().maxConcurrentCalls());
+    }
+
+    @Test
+    void commitAllRejectsDuplicateTokensAndStaleStages() {
+        var a = new LocalGuard(new LocalPolicy("a", "p", 1, List.of()), new ManualClock(0));
+        var token = ((LocalGuard.Stage.Ready) a.stage(0, new LocalPolicy("a", "p", 2, List.of()))).staged();
+        assertThrows(IllegalArgumentException.class, () -> LocalGuard.commitAll(List.of(token, token)));
+        assertEquals(0, a.snapshot().revision());
+        assertTrue(a.update(0, new LocalPolicy("a", "p", 5, List.of())).applied());
+        assertThrows(IllegalStateException.class, () -> a.commit(token));
+        assertEquals(1, a.snapshot().revision());
+        assertEquals(5, a.policy().maxConcurrentCalls());
     }
 
     @Test

@@ -27,7 +27,12 @@ import java.util.Set;
  */
 public final class RuleCodec {
     public static final int MAX_BYTES = 1024 * 1024;
+    /** schemaVersion 1：单资源快照。 */
     public static final String CAPABILITY = "local.single.v1";
+    /** schemaVersion 2：多资源快照，必须整体应用。 */
+    public static final String MULTI_CAPABILITY = "local.multi.v1";
+    public static final int CURRENT_SCHEMA = 2;
+    private static final Set<String> KNOWN_CAPABILITIES = Set.of(CAPABILITY, MULTI_CAPABILITY);
     private static final ObjectMapper JSON = JsonMapper.builder(JsonFactory.builder()
                     .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                     .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(32)
@@ -91,14 +96,24 @@ public final class RuleCodec {
     }
 
     public static RuleEnvelope sign(RuleDocument.Scope scope, long revision, RuleDocument policy, String keyId, PrivateKey key) {
+        return sign(CURRENT_SCHEMA, scope, revision, policy, keyId, key);
+    }
+
+    /** 显式指定 schema 版本，仅供需要保留 v1 单资源兼容的调用方与测试使用。 */
+    public static RuleEnvelope sign(int schemaVersion, RuleDocument.Scope scope, long revision, RuleDocument policy,
+                                   String keyId, PrivateKey key) {
+        if (schemaVersion == 1 && policy.policies().size() != 1) {
+            throw new IllegalArgumentException("schemaVersion 1 只能承载单资源快照");
+        }
+        String capability = schemaVersion == 1 ? CAPABILITY : MULTI_CAPABILITY;
         byte[] payload = write(policy).getBytes(StandardCharsets.UTF_8);
-        var unsigned = new RuleEnvelope(1, scope, revision, List.of(CAPABILITY), keyId,
+        var unsigned = new RuleEnvelope(schemaVersion, scope, revision, List.of(capability), keyId,
                 Base64.getEncoder().encodeToString(payload), sha256(payload), "");
         try {
             Signature signer = Signature.getInstance("Ed25519");
             signer.initSign(key);
             signer.update(signingBytes(unsigned));
-            var envelope = new RuleEnvelope(1, scope, revision, unsigned.minCapabilities(), keyId,
+            var envelope = new RuleEnvelope(schemaVersion, scope, revision, unsigned.minCapabilities(), keyId,
                     unsigned.payloadBase64(), unsigned.checksum(), Base64.getEncoder().encodeToString(signer.sign()));
             write(envelope);
             return envelope;
@@ -110,9 +125,15 @@ public final class RuleCodec {
     public static Verified verify(String wire, RuleDocument.Scope scope, Map<String, PublicKey> keys) {
         RuleEnvelope envelope = read(wire, RuleEnvelope.class);
         if (!envelope.scope().equals(scope)) throw new Rejected(Reason.SCOPE_MISMATCH);
-        if (envelope.schemaVersion() != 1) throw new Rejected(Reason.UNSUPPORTED_SCHEMA);
-        if (!Set.of(CAPABILITY).containsAll(envelope.minCapabilities()))
+        if (envelope.schemaVersion() != 1 && envelope.schemaVersion() != CURRENT_SCHEMA) {
+            throw new Rejected(Reason.UNSUPPORTED_SCHEMA);
+        }
+        String required = envelope.schemaVersion() == 1 ? CAPABILITY : MULTI_CAPABILITY;
+        // 声明了本 SDK 未知的能力时不猜测兼容性，直接拒绝。
+        if (!KNOWN_CAPABILITIES.containsAll(envelope.minCapabilities())
+                || !envelope.minCapabilities().contains(required)) {
             throw new Rejected(Reason.UNSUPPORTED_CAPABILITY);
+        }
         PublicKey key = keys.get(envelope.keyId());
         if (key == null) throw new Rejected(Reason.UNKNOWN_KEY);
         byte[] payload;
@@ -135,7 +156,8 @@ public final class RuleCodec {
         RuleDocument document;
         try {
             document = read(utf8(payload), RuleDocument.class);
-            document.compile();
+            // 多资源快照逐个编译校验；单资源也走同一路径。
+            document.compileAll();
         } catch (IllegalArgumentException ex) {
             throw new Rejected(Reason.INVALID_POLICY);
         }

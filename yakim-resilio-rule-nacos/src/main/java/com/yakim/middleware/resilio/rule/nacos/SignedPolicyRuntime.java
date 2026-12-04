@@ -9,11 +9,16 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.PublicKey;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 单写者发布应用器；业务入口只读 Guard，不暴露第二个参数更新通道。
+ * 一份快照包含多个资源时先全部预检、再统一提交，任何资源失败均不改变现有状态。
  */
 public final class SignedPolicyRuntime {
     private final RuleDocument.Scope scope;
@@ -93,25 +98,52 @@ public final class SignedPolicyRuntime {
             lastReason = "APPLIED";
             return persistAndReport();
         }
-        LocalGuard guard;
-        long localRevision;
+        Planned planned;
         try {
-            if (current == null) {
-                guard = new LocalGuard(verified.document().compile(), clock);
-                localRevision = 0;
-            } else {
-                guard = current.guard();
-                var update = guard.update(current.localRevision(), verified.document().compile());
-                if (!update.applied()) return reject(envelope, update.status().name());
-                localRevision = update.snapshot().revision();
-            }
+            planned = plan(verified.document());
+        } catch (StageRejected rejected) {
+            return reject(envelope, rejected.getMessage());
         } catch (RuntimeException failure) {
             return reject(envelope, "APPLY_FAILED");
         }
-        current = new Applied(envelope.revision(), envelope.checksum(), wire, guard, localRevision);
+        Map<String, Serving> next = planned.resources();
+        try {
+            var revisions = LocalGuard.commitAll(planned.staged());
+            for (var entry : revisions.entrySet()) {
+                var serving = next.get(entry.getKey());
+                next.put(entry.getKey(), new Serving(serving.guard(), entry.getValue()));
+            }
+        } catch (RuntimeException failure) {
+            // 预检通过后提交不应失败；走到这里说明不变量被破坏，必须显式暴露而不能假装成功。
+            return reject(envelope, "APPLY_PARTIAL");
+        }
+        current = new Applied(envelope.revision(), envelope.checksum(), wire, Map.copyOf(next));
         persisted = false;
         lastReason = "APPLIED";
         return persistAndReport();
+    }
+
+    /** 全部资源预检成功后才返回；任一资源失败则整份快照不生效。 */
+    private Planned plan(RuleDocument document) {
+        var resources = new LinkedHashMap<String, Serving>();
+        var staged = new ArrayList<LocalGuard.StagedPolicy>();
+        var active = current;
+        for (var resource : document.policies()) {
+            var policy = resource.compile();
+            var existing = active == null ? null : active.resources().get(resource.resourceKey());
+            if (existing == null) {
+                // 新增资源：没有债备，直接满桶起步。
+                resources.put(resource.resourceKey(), new Serving(new LocalGuard(policy, clock), 0));
+                continue;
+            }
+            var stage = existing.guard().stage(existing.localRevision(), policy);
+            if (stage instanceof LocalGuard.Stage.Rejected rejected) {
+                throw new StageRejected(rejected.status().name());
+            }
+            staged.add(((LocalGuard.Stage.Ready) stage).staged());
+            resources.put(resource.resourceKey(), existing);
+        }
+        return new Planned(resources, staged);
     }
 
     /**
@@ -121,19 +153,28 @@ public final class SignedPolicyRuntime {
         return current == null ? null : persistAndReport();
     }
 
-    public Admission tryAcquire() {
+    /** 按资源键取额；快照就绪但不包含该资源时视为无有效规则。 */
+    public Admission tryAcquire(String resourceKey) {
         Applied active = current;
         if (active == null || active.revision() < minimumRevision) {
             throw new IllegalStateException("NO_VALID_RULE");
         }
-        return active.guard().tryAcquire();
+        Serving serving = active.resources().get(resourceKey);
+        if (serving == null) throw new IllegalStateException("NO_VALID_RULE");
+        return serving.guard().tryAcquire();
+    }
+
+    /** 当前快照包含的资源键；未就绪时为空集。 */
+    public Set<String> resourceKeys() {
+        Applied active = current;
+        return active == null ? Set.of() : active.resources().keySet();
     }
 
     public View view() {
         Applied active = current;
-        return active == null ? new View(-1, "", -1, false, lastReason)
-                : new View(active.revision(), active.checksum(), active.localRevision(),
-                active.revision() >= minimumRevision, lastReason);
+        return active == null ? new View(-1, "", -1, false, lastReason, 0)
+                : new View(active.revision(), active.checksum(), localRevision(),
+                active.revision() >= minimumRevision, lastReason, active.resources().size());
     }
 
     private Result persistAndReport() {
@@ -160,7 +201,12 @@ public final class SignedPolicyRuntime {
     }
 
     private long localRevision() {
-        return current == null ? -1 : current.localRevision();
+        // 多资源时以最大本地 revision 作为诊断值；单资源行为与之前一致。
+        long maximum = -1;
+        Applied active = current;
+        if (active == null) return maximum;
+        for (var serving : active.resources().values()) maximum = Math.max(maximum, serving.localRevision());
+        return maximum;
     }
 
     private void persist(String wire) throws IOException {
@@ -181,12 +227,26 @@ public final class SignedPolicyRuntime {
         }
     }
 
-    public record View(long revision, String checksum, long localRevision, boolean ready, String lastReason) {
+    public record View(long revision, String checksum, long localRevision, boolean ready, String lastReason,
+                       int resourceCount) {
     }
 
     public record Result(long revision, String checksum, String result, String reason, long localRevision) {
     }
 
-    private record Applied(long revision, String checksum, String wire, LocalGuard guard, long localRevision) {
+    private record Serving(LocalGuard guard, long localRevision) {
+    }
+
+    private record Planned(Map<String, Serving> resources, List<LocalGuard.StagedPolicy> staged) {
+    }
+
+    private record Applied(long revision, String checksum, String wire, Map<String, Serving> resources) {
+    }
+
+    /** 预检拒绝：携带 core 给出的稳定状态名，不对外暴露堆栈。 */
+    private static final class StageRejected extends RuntimeException {
+        StageRejected(String status) {
+            super(status, null, false, false);
+        }
     }
 }

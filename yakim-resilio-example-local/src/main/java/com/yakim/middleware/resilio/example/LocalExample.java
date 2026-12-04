@@ -17,6 +17,8 @@ import java.util.concurrent.*;
  * 仅供本地集群验收的编程式样例，不是面向公网的业务服务或 Spring 适配器。
  */
 public final class LocalExample {
+    private static final String DEMO_RESOURCE = "demo.request";
+
     public static void main(String[] args) throws Exception {
         if (!"local-integration".equals(required("RESILIO_PROFILE"))) throw new IllegalStateException("仅允许本地联调");
         System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "warn");
@@ -51,7 +53,7 @@ public final class LocalExample {
                     respond(exchange, 503, Map.of("reason", "NO_VALID_RULE"));
                     return;
                 }
-                Admission admission = runtime.tryAcquire();
+                Admission admission = runtime.tryAcquire(DEMO_RESOURCE);
                 if (admission instanceof Admission.Rejected rejected) {
                     respond(exchange, rejected.reason() == Admission.Reason.RATE_LIMITED ? 429 : 503,
                             Map.of("reason", rejected.reason(), "retryAfterNanos", rejected.retryAfterNanos()));

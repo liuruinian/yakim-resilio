@@ -66,13 +66,17 @@ public class PublicationService {
         long previous = ((Number) app.get("revision")).longValue();
         if (expected != previous) throw new CommandRejected(CONFLICT, "REVISION_CONFLICT");
         if (previous == Long.MAX_VALUE) throw new CommandRejected(CONFLICT, "REVISION_EXHAUSTED");
-        var old = RuleCodec.read((String) required(store.revision(APP_ID, previous)).get("payload"), RuleDocument.class).compile();
-        var next = policy.compile();
-        if (!old.resourceKey().equals(next.resourceKey()) || !old.policyId().equals(next.policyId())
-                || (old.circuitPolicy() == null) != (next.circuitPolicy() == null)
-                || !old.rateRules().stream().map(r -> r.policyId()).toList().equals(next.rateRules().stream().map(r -> r.policyId()).toList())) {
-            throw new CommandRejected(INVALID, "UNSUPPORTED_CHANGE");
-        }
+        // 快照内允许增删资源与调整规则；差异写入审计，便于回滚与追责。
+        var previousDocument = RuleCodec.read((String) required(store.revision(APP_ID, previous)).get("payload"), RuleDocument.class);
+        var nextResources = policy.compileAll();
+        var before = new TreeSet<>(previousDocument.compileAll().keySet());
+        var added = new TreeSet<>(nextResources.keySet());
+        added.removeAll(before);
+        var removed = new TreeSet<>(before);
+        removed.removeAll(nextResources.keySet());
+        String detail = added.isEmpty() && removed.isEmpty() ? reason
+                : reason + " | +" + added + " -" + removed;
+        if (detail.length() > 256) detail = detail.substring(0, 256);
         long revision = previous + 1;
         Map<String, Object> row = newRelease(revision, key, commandHash, policy);
         store.insertRelease(row);
@@ -80,7 +84,7 @@ public class PublicationService {
         store.freezeTargets(APP_ID, (String) row.get("id"));
         store.enqueue(row);
         store.audit(Map.of("appId", APP_ID, "actor", "local-admin", "action", action,
-                "releaseId", row.get("id"), "detail", reason));
+                "releaseId", row.get("id"), "detail", detail));
         return Map.of("id", row.get("id"), "revision", revision, "checksum", row.get("checksum"), "status", "PUBLISHING");
     }
 

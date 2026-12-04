@@ -46,11 +46,8 @@ public class ResilioSpringAutoConfiguration {
                 if (runtime == null) {
                     throw new IllegalStateException("policy-source=signed-snapshot 需要 SignedPolicyRuntime Bean");
                 }
-                var resourceKey = properties.getSnapshot().getResourceKey();
-                if (resourceKey == null || resourceKey.isBlank()) {
-                    throw new IllegalStateException("policy-source=signed-snapshot 需要 resilio.spring.snapshot.resource-key");
-                }
-                yield new SignedSnapshotPolicySource(runtime, resourceKey);
+                // 资源集合由当前签名快照决定，不再需要单一 resource-key。
+                yield new SignedSnapshotPolicySource(runtime);
             }
         };
     }
