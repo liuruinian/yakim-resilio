@@ -1,12 +1,14 @@
 package com.yakim.middleware.resilio.controlplane.adapter;
 
 import com.yakim.middleware.resilio.controlplane.app.ApprovalService;
+import com.yakim.middleware.resilio.controlplane.app.AuditExportService;
 import com.yakim.middleware.resilio.controlplane.app.MachineService;
 import com.yakim.middleware.resilio.controlplane.domain.ApprovalRequest;
 import com.yakim.middleware.resilio.controlplane.domain.CommandRejected;
 import com.yakim.middleware.resilio.rule.protocol.RuleCodec;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -30,12 +32,15 @@ public class ApprovalController {
     private static final String SUBMIT = "approval:submit";
     private static final String DECIDE = "approval:decide";
     private static final String READ = "approval:read";
+    private static final String AUDIT_READ = "audit:read";
 
     private final ApprovalService approvals;
+    private final AuditExportService exports;
     private final MachineService machines;
 
-    public ApprovalController(ApprovalService approvals, MachineService machines) {
+    public ApprovalController(ApprovalService approvals, AuditExportService exports, MachineService machines) {
         this.approvals = approvals;
+        this.exports = exports;
         this.machines = machines;
     }
 
@@ -64,6 +69,35 @@ public class ApprovalController {
         machines.admin(request.getHeader("Authorization"), READ);
         return approvals.find(parse(id)).map(ApprovalController::view).orElseThrow(
                 () -> new CommandRejected(CommandRejected.Kind.NOT_FOUND, "APPROVAL_NOT_FOUND"));
+    }
+
+    /**
+     * 审计导出。用 {@code audit:read} 独立授权：能看审批不等于能批量拿走全量审计记录。
+     */
+    @GetMapping("/api/v1/audits/security")
+    public ResponseEntity<String> exportAudits(HttpServletRequest request,
+                                               @org.springframework.web.bind.annotation.RequestParam(
+                                                       value = "since", required = false) String since,
+                                               @org.springframework.web.bind.annotation.RequestParam(
+                                                       value = "until", required = false) String until,
+                                               @org.springframework.web.bind.annotation.RequestParam(
+                                                       value = "limit", defaultValue = "1000") int limit) {
+        machines.admin(request.getHeader("Authorization"), AUDIT_READ);
+        String csv = exports.export(parseInstant(since), parseInstant(until), limit);
+        return ResponseEntity.ok()
+                .header("Content-Disposition", "attachment; filename=security-audit.csv")
+                .header("Content-Type", "text/csv; charset=UTF-8")
+                .body(csv);
+    }
+
+    private static Instant parseInstant(String value) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return Instant.parse(value);
+        } catch (java.time.format.DateTimeParseException invalid) {
+            // 只接受 ISO-8601，避免时区与格式差异把区间静默解释错。
+            throw new CommandRejected(CommandRejected.Kind.INVALID, "INVALID_TIME_FORMAT");
+        }
     }
 
     private static UUID parse(String id) {

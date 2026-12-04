@@ -33,6 +33,12 @@ public class ApprovalConfiguration {
         return new ApprovalService(store, audit, allowSelf, ttl);
     }
 
+    @Bean
+    public com.yakim.middleware.resilio.controlplane.app.AuditExportService auditExportService(
+            SecurityAuditMapper mapper) {
+        return new com.yakim.middleware.resilio.controlplane.app.AuditExportService(mapper);
+    }
+
     /**
      * 发布前置闸门。默认**不**注册：审批开启但未要求强制前置时，发布行为与以前一致。
      * 要把审批变成发版硬置，需同时开启 {@code resilio.approval.enforce-release=true}。
