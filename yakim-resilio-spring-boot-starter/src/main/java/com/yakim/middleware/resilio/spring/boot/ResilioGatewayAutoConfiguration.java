@@ -2,6 +2,8 @@ package com.yakim.middleware.resilio.spring.boot;
 
 import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.gateway.GovernedGlobalFilter;
+import com.yakim.middleware.resilio.webflux.SharedQuotaBinding;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -22,8 +24,9 @@ public class ResilioGatewayAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public GovernedGlobalFilter resilioGovernedGlobalFilter(GovernancePolicySource source,
-                                                            ResilioSpringProperties properties) {
+                                                            ResilioSpringProperties properties,
+                                                            ObjectProvider<SharedQuotaBinding> quota) {
         return new GovernedGlobalFilter(source, properties.isFailOnMissingPolicy(),
-                properties.getGateway().getRouteResources());
+                properties.getGateway().getRouteResources(), quota.getIfAvailable());
     }
 }

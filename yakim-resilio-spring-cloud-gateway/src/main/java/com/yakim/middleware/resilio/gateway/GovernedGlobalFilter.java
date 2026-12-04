@@ -5,7 +5,10 @@ import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Lease;
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.core.Outcome;
+import com.yakim.middleware.resilio.webflux.SharedQuotaBinding;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
@@ -28,17 +31,26 @@ import reactor.core.publisher.SignalType;
  * <p>
  * 准入只有内存 CAS 与短临界区，无阻塞调用，可运行在 event loop 上；
  * 早于路由转发过滤器执行，业务不会被提前触发。
+ * <p>
+ * 主体级共享配额排在本地准入之后，并且与 WebFlux 适配器共用同一套主体与配额抽象。
  */
 public final class GovernedGlobalFilter implements GlobalFilter, Ordered {
     private final GovernancePolicySource source;
     private final boolean failOnMissingPolicy;
     private final Map<String, String> routeResources;
+    private final SharedQuotaBinding quota;
 
     public GovernedGlobalFilter(GovernancePolicySource source, boolean failOnMissingPolicy,
                                 Map<String, String> routeResources) {
+        this(source, failOnMissingPolicy, routeResources, null);
+    }
+
+    public GovernedGlobalFilter(GovernancePolicySource source, boolean failOnMissingPolicy,
+                                Map<String, String> routeResources, SharedQuotaBinding quota) {
         this.source = source;
         this.failOnMissingPolicy = failOnMissingPolicy;
         this.routeResources = Map.copyOf(routeResources);
+        this.quota = quota;
     }
 
     @Override
@@ -66,7 +78,45 @@ public final class GovernedGlobalFilter implements GlobalFilter, Ordered {
             return reject(exchange, RejectionCode.of(rejected.reason()), rejected.retryAfterNanos());
         }
         Lease lease = ((Admission.Allowed) admission.get()).lease();
+        return subjectAware(exchange, resourceKey, chain, lease);
+    }
+
+    private Mono<Void> subjectAware(ServerWebExchange exchange, String resourceKey, GatewayFilterChain chain,
+                                    Lease lease) {
+        if (quota == null) return proceed(exchange, chain, lease);
+        SharedQuotaRule rule = quota.rules().ruleFor(resourceKey).orElse(null);
+        if (rule == null) return proceed(exchange, chain, lease);
+        return quota.subjects().resolve(exchange)
+                .map(String::trim)
+                .defaultIfEmpty("")
+                .flatMap(subject -> subject.isEmpty()
+                        ? missingSubject(exchange, chain, lease)
+                        : quota.gate().decide(rule, subject)
+                                .flatMap(decision -> decision.admitted()
+                                        ? proceed(exchange, chain, lease)
+                                        : rejectQuota(exchange, lease, decision)));
+    }
+
+    private Mono<Void> missingSubject(ServerWebExchange exchange, GatewayFilterChain chain, Lease lease) {
+        return quota.failOnMissingSubject()
+                ? rejectQuota(exchange, lease, RejectionCode.SUBJECT_MISSING, 0)
+                : proceed(exchange, chain, lease);
+    }
+
+    private Mono<Void> proceed(ServerWebExchange exchange, GatewayFilterChain chain, Lease lease) {
         return chain.filter(exchange).doFinally(signal -> lease.complete(outcome(exchange, signal)));
+    }
+
+    private Mono<Void> rejectQuota(ServerWebExchange exchange, Lease lease, QuotaDecision decision) {
+        return decision instanceof QuotaDecision.Limited limited
+                ? rejectQuota(exchange, lease, RejectionCode.RATE_LIMITED, limited.retryAfterNanos())
+                : rejectQuota(exchange, lease, RejectionCode.SHARED_QUOTA_UNAVAILABLE, 0);
+    }
+
+    private Mono<Void> rejectQuota(ServerWebExchange exchange, Lease lease, RejectionCode code, long retryAfterNanos) {
+        // 本地已经放行过：必须释放占用，且自己的拒绝不计入依赖失败。
+        lease.complete(Outcome.CANCELLED);
+        return reject(exchange, code, retryAfterNanos);
     }
 
     private static Outcome outcome(ServerWebExchange exchange, SignalType signal) {

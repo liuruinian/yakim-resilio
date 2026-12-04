@@ -11,6 +11,8 @@
   <dependencies>
     <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-core</artifactId></dependency>
     <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-adapter</artifactId></dependency>
+    <!-- 复用 WebFlux 适配器里的主体与共享配额抽象，避免网关再写一份“主体从哪里取”。 -->
+    <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-webflux</artifactId></dependency>
     <dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-gateway-server</artifactId></dependency>
     <!-- Gateway 将 webflux 声明为可选依赖，这里显式补齐否则无法编译。 -->
     <dependency><groupId>org.springframework</groupId><artifactId>spring-webflux</artifactId><version>${spring-framework.version}</version></dependency>

@@ -41,7 +41,7 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 215 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 13、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+现有 225 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 16、Gateway 12、CircuitBreaker 20、starter 13、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
 至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
 信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
@@ -185,7 +185,10 @@ resilio:
 - **无阻塞**：准入只做内存 CAS 与短临界区，不发起任何阻塞调用，可直接运行在 event loop 上。
 - **Gateway 只治理显式配置的路由**：未列入 `gateway.route-resources` 的路由原样放行，避免把网关全部流量默认拒绝。
 - **拒绝响应**：与 MVC 一致（429/503 + 稳定原因码），且不会调用后续过滤器链，业务不会被触发。
-- WebFlux 未做身份维度（不使用 ThreadLocal）；需要 `@Governed` 请用 MVC 适配器。
+- **WebFlux 与 Gateway 已支持主体维度**：共享配额排在本地准入之后，主体由 `ReactiveSubjectResolver` 取（默认读同一个请求头），
+  不用 ThreadLocal；需要 `@Governed` 仍请用 MVC 适配器。
+- **配额拒绝必须释放本地占用**：WebFlux/Gateway 在返回 429/503 前先 `lease.complete(CANCELLED)`，
+  否则并发位会泄漏（已有专门用例：并发位设为 1，配额拒绝后第二个请求仍能走到配额判定）。
 
 ## 出站熔断与 Feign
 

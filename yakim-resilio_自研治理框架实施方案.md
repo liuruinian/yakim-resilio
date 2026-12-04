@@ -1161,13 +1161,46 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 - **无定时驱动**：投影需要调度器或运维触发；本批只给手动端点。
 - **WebFlux/Gateway 主体接线、降级指标未做**。
 
+## 第九批（收尾）：WebFlux 与 Gateway 的主体接线
+
+### 依赖方向
+
+主体与配额抽象放在 `-webflux`（`ReactiveSubjectResolver`、`ReactiveSharedQuotaGate`、`SharedQuotaBinding`），
+网关模块依赖 `-webflux` 复用同一套抽象，而不是再写一份「主体从哪里取」。
+`-redis` 不反向依赖 `-webflux`：它在 `-redis` 里只提供 `RuleBasedReactiveSharedQuotaGate`，
+由 starter 用方法引用适配成 `ReactiveSharedQuotaGate`。
+
+### 关键决策
+
+- **不能用 ThreadLocal**：WebFlux 上一个线程处理多个请求，用 ThreadLocal 会把 A 请求的主体传给 B 请求，
+  小流量下根本测不出来。因此主体只通过显式参数传递。
+- **配额拒绝必须先释放本地 Lease**：两个适配器都在返回 429/503 前调用 `lease.complete(CANCELLED)`，
+  否则并发位会泄漏——而且泄漏后表现为「偶发 503」，极难归因。
+- **按规则自带策略分派**：曾一度在响应式门面里写死 `FAIL_CLOSED`，这会让声明 `LOCAL_FALLBACK` 的业务
+  在 Redis 抖动时被全量拒绝，而声明 `FAIL_OPEN` 的登录防刷又等于没有防护。改为 `RuleBasedReactiveSharedQuotaGate`
+  按 `rule.failurePolicy()` 分派，三个 `ReactiveSharedQuotaGuard` 在启动期建好。
+- **降级不切调度器**：本地保底是纯 CPU 的 GCRA 计算，可以直接在 event loop 上完成。
+
+### 验收证据
+
+- 新增 10 项测试：WebFlux 6（配额拒绝释放本地并发位、503 区别于 429、缺主体 400、缺主体可放宽且不调门面、
+  无规则不调门面、主体与整条规则透传），Gateway 4（routeId 映射、429+释放、缺主体 400、未列入路由不治理）。
+- 全量 225 项 BUILD SUCCESS。
+
+### 未尽事项
+
+- **starter 的响应式自动装配无专门测试**：`ResilioReactiveSharedQuotaAutoConfiguration` 的 bean 组合
+  只经过编译与手工推演，未用 `ReactiveWebApplicationContextRunner` 覆盖。
+- 降级指标仍未接；`LOCAL_FALLBACK` 在响应式侧默认无保底速率（传 null），判定会落到「未配置」而拒绝。
+- 无真实 Redis 下的响应式端到端用例（现有真实验收只覆盖阻塞路径）。
+
 ## 剩余工作规划（对应 787–790 中尚未完成部分）
 
 按依赖与可验证性排序；每批均要求可独立构建、可单独验收。
 
 | 批次 | 范围 | 主要阻塞/风险 |
 |---|---|---|
-| 第九批（收尾） | WebFlux/Gateway 主体接线、降级指标、投影定时驱动、Flyway 迁移实跑 | 需求固定口径；可与第十批并行 |
+| 第九批（收尾） | 响应式自动装配测试、降级指标、投影定时驱动、Flyway 迁移实跑 | 均可在现有模块增量做 |
 | 第十批 | 控制面正式安全与治理：OIDC 登录、RBAC、审批、SQL 审计导出、机器身份 | 需可用 OIDC issuer；本机只能用测试 IdP，不能声称为生产安全 |
 | 第十一批 | 管理台（8 类页面） | 工作量大；需与后端 API 同步交付，不能只交静态页 |
 | 第十二批 | 性能与长稳：jcstress/Lincheck、JMH、k6、24h 长稳、正式 Helm/HA | 需固定硬件与压测口径；24h 长稳无法在单次会话内完成 |

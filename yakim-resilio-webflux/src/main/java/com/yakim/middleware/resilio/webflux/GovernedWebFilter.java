@@ -3,6 +3,8 @@ package com.yakim.middleware.resilio.webflux;
 import com.yakim.middleware.resilio.adapter.AdmissionResults;
 import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.adapter.RejectionCode;
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Lease;
 import com.yakim.middleware.resilio.core.Outcome;
@@ -30,19 +32,30 @@ import reactor.core.publisher.SignalType;
  * 准入只做内存 CAS 与短临界区，不发起任何阻塞调用，因此可以直接运行在 event loop 上。
  * <p>
  * WebFilter 阶段拿不到 HandlerMethod，故只支持按路由模板匹配；需要 @Governed 请使用 MVC 适配器。
+ * <p>
+ * 主体级共享配额排在本地准入之后：本地已拒绝的请求在取额阶段就返回了，不会再消耗一份全局额度。
+ * 配额拒绝时必须先把本地 Lease 释放掉，否则并发位会泄漏。
  */
 public final class GovernedWebFilter implements WebFilter, Ordered {
     private static final PathPatternParser PARSER = PathPatternParser.defaultInstance;
     private final GovernancePolicySource source;
     private final boolean failOnMissingPolicy;
     private final Map<String, PathPattern> routes;
+    private final SharedQuotaBinding quota;
 
-    public GovernedWebFilter(GovernancePolicySource source, boolean failOnMissingPolicy, Map<String, String> routeResources) {
+    public GovernedWebFilter(GovernancePolicySource source, boolean failOnMissingPolicy,
+                             Map<String, String> routeResources) {
+        this(source, failOnMissingPolicy, routeResources, null);
+    }
+
+    public GovernedWebFilter(GovernancePolicySource source, boolean failOnMissingPolicy,
+                             Map<String, String> routeResources, SharedQuotaBinding quota) {
         this.source = source;
         this.failOnMissingPolicy = failOnMissingPolicy;
         var patterns = new LinkedHashMap<String, PathPattern>();
         routeResources.forEach((pattern, resource) -> patterns.put(resource, PARSER.parse(pattern)));
         this.routes = Map.copyOf(patterns);
+        this.quota = quota;
     }
 
     @Override
@@ -69,7 +82,47 @@ public final class GovernedWebFilter implements WebFilter, Ordered {
         }
         Lease lease = ((Admission.Allowed) admission.get()).lease();
         // 迟到回调与重复信号由 Lease 自身 CAS 去重，这里只在首个终止信号释放一次。
+        return subjectAware(exchange, resourceKey, chain, lease);
+    }
+
+    /** 本地已放行后，再按主体做跨 Pod 共享配额判定。 */
+    private Mono<Void> subjectAware(ServerWebExchange exchange, String resourceKey, WebFilterChain chain,
+                                    Lease lease) {
+        if (quota == null) return proceed(exchange, chain, lease);
+        SharedQuotaRule rule = quota.rules().ruleFor(resourceKey).orElse(null);
+        if (rule == null) return proceed(exchange, chain, lease);
+        return quota.subjects().resolve(exchange)
+                .map(String::trim)
+                .defaultIfEmpty("")
+                .flatMap(subject -> subject.isEmpty()
+                        ? missingSubject(exchange, chain, lease)
+                        : quota.gate().decide(rule, subject)
+                                .flatMap(decision -> decision.admitted()
+                                        ? proceed(exchange, chain, lease)
+                                        : rejectQuota(exchange, lease, decision)));
+    }
+
+    private Mono<Void> missingSubject(ServerWebExchange exchange, WebFilterChain chain, Lease lease) {
+        // 不做匿名回落：缺主体就等于没有维度，静默放行会让总量控制名存实亡。
+        return quota.failOnMissingSubject()
+                ? rejectQuota(exchange, lease, RejectionCode.SUBJECT_MISSING, 0)
+                : proceed(exchange, chain, lease);
+    }
+
+    private Mono<Void> proceed(ServerWebExchange exchange, WebFilterChain chain, Lease lease) {
         return chain.filter(exchange).doFinally(signal -> lease.complete(outcome(exchange, signal)));
+    }
+
+    private Mono<Void> rejectQuota(ServerWebExchange exchange, Lease lease, QuotaDecision decision) {
+        return decision instanceof QuotaDecision.Limited limited
+                ? rejectQuota(exchange, lease, RejectionCode.RATE_LIMITED, limited.retryAfterNanos())
+                : rejectQuota(exchange, lease, RejectionCode.SHARED_QUOTA_UNAVAILABLE, 0);
+    }
+
+    private Mono<Void> rejectQuota(ServerWebExchange exchange, Lease lease, RejectionCode code, long retryAfterNanos) {
+        // 本地已经放行过：这里必须释放占用，且自己的拒绝不计入依赖失败。
+        lease.complete(Outcome.CANCELLED);
+        return reject(exchange, code, retryAfterNanos);
     }
 
     private String resolve(PathContainer path) {

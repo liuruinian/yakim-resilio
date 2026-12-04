@@ -4,3 +4,4 @@ com.yakim.middleware.resilio.spring.boot.ResilioReactiveAutoConfiguration
 com.yakim.middleware.resilio.spring.boot.ResilioGatewayAutoConfiguration
 com.yakim.middleware.resilio.spring.boot.ResilioCircuitBreakerAutoConfiguration
 com.yakim.middleware.resilio.spring.boot.ResilioSharedQuotaAutoConfiguration
+com.yakim.middleware.resilio.spring.boot.ResilioReactiveSharedQuotaAutoConfiguration
