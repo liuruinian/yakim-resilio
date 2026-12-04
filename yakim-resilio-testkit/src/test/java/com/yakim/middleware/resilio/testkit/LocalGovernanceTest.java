@@ -189,11 +189,11 @@ class LocalGovernanceTest {
         return new LocalGuard(new LocalPolicy("route:orders", "orders", concurrency, rules), new ManualClock(0));
     }
 
-    private static Lease lease(LocalGuard guard) {
+    static Lease lease(LocalGuard guard) {
         return assertInstanceOf(Admission.Allowed.class, guard.tryAcquire()).lease();
     }
 
-    private static void race(int threads, Runnable action) throws Exception {
+    static void race(int threads, Runnable action) throws Exception {
         var executor = Executors.newFixedThreadPool(threads);
         var start = new CountDownLatch(1);
         var ready = new CountDownLatch(threads);

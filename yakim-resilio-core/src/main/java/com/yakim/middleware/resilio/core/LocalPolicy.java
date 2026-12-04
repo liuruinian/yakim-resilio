@@ -4,9 +4,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 
-/** 启动期不可变本地策略；空速率列表表示仅并发保护，最多八条速率规则按 AND 执行。 */
+/** 不可变本地策略；最多八条速率规则按 AND 执行，circuitPolicy 为 null 表示不启用熔断。 */
 public record LocalPolicy(String resourceKey, String policyId, int maxConcurrentCalls,
-                          List<RateRule> rateRules) {
+                          List<RateRule> rateRules, CircuitPolicy circuitPolicy) {
+    /** 保留原固定策略的构造方式，默认不启用熔断。 */
+    public LocalPolicy(String resourceKey, String policyId, int maxConcurrentCalls, List<RateRule> rateRules) {
+        this(resourceKey, policyId, maxConcurrentCalls, rateRules, null);
+    }
+
     public LocalPolicy {
         validateKey(resourceKey);
         validateKey(policyId);

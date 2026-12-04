@@ -10,11 +10,17 @@ import java.util.concurrent.atomic.AtomicReference;
  * 同步调用可用 try-with-resources；异步调用必须绑定真实终止生命周期。
  */
 public final class Lease implements AutoCloseable {
-    private final ConcurrencyGate gate;
+    private final LocalGuard owner;
+    private final PolicySnapshot snapshot;
+    private final CircuitBreaker.Permit permit;
+    private final long startedAt;
     private final AtomicReference<Outcome> outcome = new AtomicReference<>();
 
-    Lease(ConcurrencyGate gate) {
-        this.gate = gate;
+    Lease(LocalGuard owner, PolicySnapshot snapshot, CircuitBreaker.Permit permit, long startedAt) {
+        this.owner = owner;
+        this.snapshot = snapshot;
+        this.permit = permit;
+        this.startedAt = startedAt;
     }
 
     public boolean complete(Outcome result) {
@@ -22,12 +28,17 @@ public final class Lease implements AutoCloseable {
         if (!outcome.compareAndSet(null, result)) {
             return false;
         }
-        gate.release();
+        owner.complete(permit, startedAt, result);
         return true;
     }
 
     public Optional<Outcome> outcome() {
         return Optional.ofNullable(outcome.get());
+    }
+
+    /** 调用终止前始终保有其准入版本；后续更新不替换此句柄。 */
+    public PolicySnapshot snapshot() {
+        return snapshot;
     }
 
     @Override

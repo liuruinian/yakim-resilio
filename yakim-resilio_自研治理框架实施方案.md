@@ -6,7 +6,7 @@
 
 项目名称统一为 `yakim-resilio`，GitHub 仓库为 <https://github.com/liuruinian/yakim-resilio>，Maven 模块及制品采用 `yakim-resilio-*` 前缀。
 
-统一 Maven groupId：`com.yakim.middleware.resilio`。Java 包名、`RESILIO_*` 环境变量、数据库 schema、配置协议命名及宿主桥接模块命名保持原约定；本地工作目录仍为 `e:\resilio`。
+统一 Maven groupId：`com.yakim.middleware.resilio`。Java 包名、`RESILIO_*` 环境变量、数据库 schema、配置协议命名及宿主桥接模块命名保持原约定；当前本地工作目录为 `e:\yakim-resilio`。
 
 根据已确认的需求，V1 同时交付：
 
@@ -714,3 +714,32 @@ Helm 提供 `local` 和 `ha` values：
 - 未执行 Spring Cloud 兼容测试、数据库联调、性能压测、jcstress、现网接入或 K8s 部署；未修改 scoc-service。
 
 下一批优先补齐熔断代际、规则与状态分离协议及测试，再打通最小发布→SDK→ACK 闭环；后续适配器按方案逐模块新增，避免把空模块误认为已实现能力。
+
+## 第二批：内核补齐设计与交付（0.1.0-SNAPSHOT）
+
+- 范围限于 core/testkit：COUNT/TIME 熔断、半开探针与代际隔离、Lease 集成，以及本地规则参数更新；不包含 Redis、平台发布、UI、现网接入或 K8s。
+- 采用资源级短重配置屏障协调准入、完成与更新；不使用全局锁，不在锁内执行业务、网络或用户回调。core 继续仅依赖 JDK。
+- 准入顺序为熔断探针→并发→速率→Lease。后续拒绝归还未使用探针及并发；速率额度不退款。Lease 至多一次完成；取消、UNKNOWN 不算成功，旧 epoch 完成不得污染新代际。
+- 熔断包含最小样本、失败率/慢调用率、OPEN 等待及恢复 jitter、半开探针上限和最长驻留时间；采用有界窗口及单调时钟。
+- 不可变策略快照与运行状态分离；本地更新携带 expectedRevision，校验或转换失败保留旧版本及状态。并发降额保留真实占用；速率变化保守转换债务；参数更新不能关闭已 OPEN 的熔断器。
+- 本批仅支持同资源、同规则身份的参数调整，规则增删、身份迁移、熔断启停明确拒绝。窗口结构变化重建统计并隔离旧代际，但保留保护状态。
+- 验收覆盖半开竞争、迟到完成、取消与重复释放、更新冲突、债务保留、并发降额及计时回绕；性能目标仍须独立实测，不将同步设计视为已达标。
+- 设计及实际交付记录维护在本方案内，不另建设计文档；本批不自动提交或推送 Git。
+
+### 本批实际交付
+
+- 已实现 `CircuitPolicy`、有界 COUNT/TIME 窗口、`CLOSED/OPEN/HALF_OPEN` 状态机及恢复 jitter；失败率/慢调用率以整数基点比较。TIME 整桶淘汰，边缘误差小于桶宽。
+- `LocalGuard` 集成熔断与资源级屏障；`Lease` 保留准入 `PolicySnapshot`。未执行的调用使用 UNKNOWN 关闭；取消/UNKNOWN 不记样本；时钟或随机源故障仍释放真实已终止的占用。耗时按完成采样计算，迟到记账不额外计入慢调用。
+- 半开成功额度、当前 epoch 占用与跨代物理探针分别维护。半开超时、窗口切换、半开降额和重复完成均不得重置尚在执行的探针占用。
+- `update(expectedRevision, nextPolicy)` 提供本地原子参数更新和结构化拒绝；本地 revision 从 0 递增，不等同于平台签名发布版本。全部债务转换成功后才安装新参数；旧 Lease 继续持有原快照。
+- 速率状态以 `D' = max(D, ceil(D × 新interval / 旧interval))` 保守转换；更新期使用 JDK BigInteger 防止中间乘法溢出，热路径不使用 BigInteger。反复升降速率可能积累保守债务，超过安全范围拒绝更新并保留旧状态。
+- 熔断参数变化隔离旧 epoch；窗口结构或慢阈值变化重建统计，其余已完成统计可保留。OPEN/HALF_OPEN 的本轮截止时间不变，新等待参数在下次进入对应状态时使用。
+- 保留原四参 `LocalPolicy` 构造及准入/完成 API 的源码用法；熔断默认未启用。规则增删、重排、身份迁移和熔断启停仍需后续受控迁移方案。
+
+### 验证证据与剩余边界
+
+- 测试从 15 项增至 66 项：原有 15 项、本地熔断 30 项、参数更新 21 项，全部通过；包含 2,000 步独立 COUNT 参考模型、虚拟时钟回绕、半开并发争抢、500 次更新与并发准入/完成交错等场景。
+- 本地 Java 17.0.16 与 Java 21.0.10 执行 `mvn -B -ntp -Pcontrol-plane verify` 均通过；Java 21 纯 SDK 构建及 JaCoCo 聚合检查通过。core 行覆盖率为 351/363（96.7%），分支为 232/264（87.9%）；报告在 testkit 的 `target/site/jacoco-aggregate/`，未加入运行依赖。
+- `jdeps --print-module-deps` 仍仅输出 `java.base`，字节码 major version 为 61；本次未新增第三方运行依赖。以上为本地证据，不代表已取得远端 CI 结果。
+- 尚未执行 jcstress/Lincheck、JMH、24 小时长稳、数据库联调或 K8s；资源级锁争用成本尚未量化。测试通过不代表完整 M1 或 V1 验收完成。
+- 下一批推进最小发布→SDK→ACK 闭环，需补齐签名发布信封、快照校验及编译、平台/SDK 版本映射与失败 ACK；动态 subject、OFF/OBSERVE、Redis、Spring 适配和治理平台仍按原路线实施。

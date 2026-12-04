@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** 无等待队列的并发令牌；释放权仅交给准入流程及 Lease。 */
 final class ConcurrencyGate {
-    private final int limit;
+    private int limit;
     private final AtomicInteger active = new AtomicInteger();
 
     ConcurrencyGate(int limit) {
@@ -24,6 +24,11 @@ final class ConcurrencyGate {
                 return true;
             }
         }
+    }
+
+    /** 由资源屏障串行调用；降低上限不得撤销真实在途占用。 */
+    void reconfigure(int nextLimit) {
+        limit = nextLimit;
     }
 
     void release() {
