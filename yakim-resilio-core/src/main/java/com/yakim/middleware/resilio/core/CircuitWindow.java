@@ -2,7 +2,9 @@ package com.yakim.middleware.resilio.core;
 
 import java.util.Arrays;
 
-/** 仅在所属资源屏障内访问；COUNT 精确淘汰，TIME 整桶淘汰（边缘误差小于桶宽）。 */
+/**
+ * 仅在所属资源屏障内访问；COUNT 精确淘汰，TIME 整桶淘汰（边缘误差小于桶宽）。
+ */
 final class CircuitWindow {
     private static final long MAX_SAMPLES = Long.MAX_VALUE / 10_000;
     private final byte[] outcomes;
@@ -85,7 +87,15 @@ final class CircuitWindow {
         calls = failures = slowCalls = 0;
     }
 
-    long calls() { return calls; }
-    long failures() { return failures; }
-    long slowCalls() { return slowCalls; }
+    long calls() {
+        return calls;
+    }
+
+    long failures() {
+        return failures;
+    }
+
+    long slowCalls() {
+        return slowCalls;
+    }
 }

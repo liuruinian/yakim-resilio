@@ -3,12 +3,13 @@ package com.yakim.middleware.resilio.core;
 import java.time.Duration;
 import java.util.Objects;
 
-/** 熔断固定参数；比例采用基点（1～10000），TIME 窗口以有限个时间桶统计完成结果。 */
+/**
+ * 熔断固定参数；比例采用基点（1～10000），TIME 窗口以有限个时间桶统计完成结果。
+ */
 public record CircuitPolicy(WindowType windowType, int windowSize, Duration bucketDuration,
                             int minCalls, int failureRateBps, int slowCallRateBps,
                             Duration slowCallDuration, Duration openDuration, Duration openJitter,
                             int halfOpenMaxCalls, Duration halfOpenMaxDuration) {
-    public enum WindowType { COUNT, TIME }
     static final long MAX_NANOS = Long.MAX_VALUE / 4;
 
     public CircuitPolicy {
@@ -50,4 +51,6 @@ public record CircuitPolicy(WindowType windowType, int windowSize, Duration buck
             throw new IllegalArgumentException("时长溢出", ex);
         }
     }
+
+    public enum WindowType {COUNT, TIME}
 }

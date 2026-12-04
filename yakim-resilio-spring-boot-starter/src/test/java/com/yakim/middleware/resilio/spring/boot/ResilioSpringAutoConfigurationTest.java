@@ -1,0 +1,94 @@
+package com.yakim.middleware.resilio.spring.boot;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.yakim.middleware.resilio.spring.GovernancePolicySource;
+import com.yakim.middleware.resilio.spring.GovernedInterceptor;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+class ResilioSpringAutoConfigurationTest {
+    private final WebApplicationContextRunner web = new WebApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ResilioSpringAutoConfiguration.class));
+
+    @Test
+    void disabledByDefaultRegistersNothing() {
+        web.run(context -> {
+            assertThat(context).doesNotHaveBean(GovernedInterceptor.class);
+            assertThat(context).doesNotHaveBean(GovernancePolicySource.class);
+        });
+    }
+
+    @Test
+    void explicitToggleAndPropertiesSourceAssembleMvcAdapter() {
+        web.withPropertyValues(
+                        "resilio.spring.enabled=true",
+                        "resilio.spring.policies.[demo.request].policy-id=demo-policy",
+                        "resilio.spring.policies.[demo.request].max-concurrent-calls=4",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].policy-id=rate",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].permits=10",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].period=1s",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].burst=5",
+                        "resilio.spring.policies.[demo.request].circuit.min-calls=5")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(GovernedInterceptor.class);
+                    assertThat(context).hasSingleBean(WebMvcConfigurer.class);
+                    var source = context.getBean(GovernancePolicySource.class);
+                    assertThat(source.policyId("demo.request")).contains("demo-policy");
+                    assertThat(source.acquire("unknown.resource")).isEmpty();
+                    // 每次 acquire 都会消耗额度，这里只验证来源可用且有策略。
+                    assertThat(source.acquire("demo.request")).isPresent();
+                });
+    }
+
+    @Test
+    void mvcAdapterCanBeOptedOutWithoutDisablingPolicySource() {
+        web.withPropertyValues(
+                        "resilio.spring.enabled=true",
+                        "resilio.spring.mvc.enabled=false",
+                        "resilio.spring.policies.[demo.request].max-concurrent-calls=2")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(GovernedInterceptor.class);
+                    assertThat(context).doesNotHaveBean(WebMvcConfigurer.class);
+                });
+    }
+
+    @Test
+    void missingOrInvalidPolicyFailsFast() {
+        web.withPropertyValues("resilio.spring.enabled=true")
+                .run(context -> assertThat(context).hasFailed());
+        web.withPropertyValues("resilio.spring.enabled=true",
+                        "resilio.spring.policies.[demo.request].max-concurrent-calls=0")
+                .run(context -> assertThat(context).hasFailed());
+        web.withPropertyValues("resilio.spring.enabled=true",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].policy-id=rate",
+                        "resilio.spring.policies.[demo.request].rate-rules[0].permits=0")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void signedSnapshotSourceRequiresRuntimeAndResourceKey() {
+        web.withPropertyValues("resilio.spring.enabled=true", "resilio.spring.policy-source=signed-snapshot")
+                .run(context -> assertThat(context).hasFailed());
+        web.withPropertyValues("resilio.spring.enabled=true", "resilio.spring.policy-source=signed-snapshot",
+                        "resilio.spring.snapshot.resource-key=demo.request")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void onlyServletApplicationsAreConfigured() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ResilioSpringAutoConfiguration.class))
+                .withPropertyValues("resilio.spring.enabled=true",
+                        "resilio.spring.policies.[demo.request].max-concurrent-calls=2")
+                .run(context -> assertThat(context).doesNotHaveBean(GovernedInterceptor.class));
+        // WebFlux 不在本切片范围：显式声明只在 SERVLET 应用生效，避免对响应式栈产生隐式影响。
+        var condition = ResilioSpringAutoConfiguration.class.getAnnotation(ConditionalOnWebApplication.class);
+        assertThat(condition).isNotNull();
+        assertThat(condition.type()).isEqualTo(ConditionalOnWebApplication.Type.SERVLET);
+    }
+}

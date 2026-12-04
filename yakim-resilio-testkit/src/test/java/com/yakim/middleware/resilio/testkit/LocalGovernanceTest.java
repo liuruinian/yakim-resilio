@@ -17,6 +17,42 @@ import static org.junit.jupiter.api.Assertions.*;
 class LocalGovernanceTest {
     private static final Duration SECOND = Duration.ofSeconds(1);
 
+    private static LocalPolicy.RateRule rule(String id, int burst) {
+        return new LocalPolicy.RateRule(id, new RateLimit(1, SECOND, burst));
+    }
+
+    private static LocalGuard guard(int concurrency, List<LocalPolicy.RateRule> rules) {
+        return new LocalGuard(new LocalPolicy("route:orders", "orders", concurrency, rules), new ManualClock(0));
+    }
+
+    static Lease lease(LocalGuard guard) {
+        return assertInstanceOf(Admission.Allowed.class, guard.tryAcquire()).lease();
+    }
+
+    static void race(int threads, Runnable action) throws Exception {
+        var executor = Executors.newFixedThreadPool(threads);
+        var start = new CountDownLatch(1);
+        var ready = new CountDownLatch(threads);
+        try {
+            var futures = new ArrayList<Future<?>>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(10, TimeUnit.SECONDS)) throw new AssertionError("等待起跑超时");
+                    action.run();
+                    return null;
+                }));
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            start.countDown();
+            for (Future<?> future : futures) future.get(15, TimeUnit.SECONDS);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(longs = {0, -500, Long.MAX_VALUE - 5, Long.MIN_VALUE + 5})
     void burstBoundaryAndTimerWrap(long start) {
@@ -179,41 +215,5 @@ class LocalGovernanceTest {
         assertThrows(IllegalArgumentException.class, () -> guard(1, List.of(rule("r", 1), rule("r", 1))));
         assertThrows(IllegalArgumentException.class, () -> guard(1,
                 IntStream.range(0, 9).mapToObj(i -> rule("r" + i, 1)).toList()));
-    }
-
-    private static LocalPolicy.RateRule rule(String id, int burst) {
-        return new LocalPolicy.RateRule(id, new RateLimit(1, SECOND, burst));
-    }
-
-    private static LocalGuard guard(int concurrency, List<LocalPolicy.RateRule> rules) {
-        return new LocalGuard(new LocalPolicy("route:orders", "orders", concurrency, rules), new ManualClock(0));
-    }
-
-    static Lease lease(LocalGuard guard) {
-        return assertInstanceOf(Admission.Allowed.class, guard.tryAcquire()).lease();
-    }
-
-    static void race(int threads, Runnable action) throws Exception {
-        var executor = Executors.newFixedThreadPool(threads);
-        var start = new CountDownLatch(1);
-        var ready = new CountDownLatch(threads);
-        try {
-            var futures = new ArrayList<Future<?>>();
-            for (int i = 0; i < threads; i++) {
-                futures.add(executor.submit(() -> {
-                    ready.countDown();
-                    if (!start.await(10, TimeUnit.SECONDS)) throw new AssertionError("等待起跑超时");
-                    action.run();
-                    return null;
-                }));
-            }
-            assertTrue(ready.await(10, TimeUnit.SECONDS));
-            start.countDown();
-            for (Future<?> future : futures) future.get(15, TimeUnit.SECONDS);
-        } finally {
-            start.countDown();
-            executor.shutdownNow();
-            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
-        }
     }
 }

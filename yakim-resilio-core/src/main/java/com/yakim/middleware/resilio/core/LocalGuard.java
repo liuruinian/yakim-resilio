@@ -12,21 +12,23 @@ import java.util.function.LongSupplier;
  * 注入时钟和随机源必须线程安全；在屏障外采样，不在锁内执行外部回调。
  */
 public final class LocalGuard {
-    private volatile PolicySnapshot snapshot;
     private final ConcurrencyGate gate;
     private final CircuitBreaker breaker;
     private final NanoClock clock;
     private final LongSupplier entropy;
     private final ReentrantLock barrier = new ReentrantLock();
+    private final Admission.Rejected concurrencyRejection;
+    private volatile PolicySnapshot snapshot;
     private GcraLimiter[] limiters;
     private long lastTime;
-    private final Admission.Rejected concurrencyRejection;
 
     public LocalGuard(LocalPolicy policy, NanoClock clock) {
         this(policy, clock, () -> ThreadLocalRandom.current().nextLong());
     }
 
-    /** 可注入确定性随机源，供恢复 jitter 的可重复测试使用。 */
+    /**
+     * 可注入确定性随机源，供恢复 jitter 的可重复测试使用。
+     */
     public LocalGuard(LocalPolicy policy, NanoClock clock, LongSupplier entropy) {
         this.snapshot = new PolicySnapshot(0, policy);
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -38,6 +40,16 @@ public final class LocalGuard {
                 .map(rule -> new GcraLimiter(rule.limit(), clock, lastTime)).toArray(GcraLimiter[]::new);
         this.concurrencyRejection = new Admission.Rejected(
                 Admission.Reason.CONCURRENCY_LIMITED, policy.policyId(), 0);
+    }
+
+    private static boolean sameIdentity(LocalPolicy old, LocalPolicy next) {
+        if (!old.resourceKey().equals(next.resourceKey()) || !old.policyId().equals(next.policyId())
+                || (old.circuitPolicy() == null) != (next.circuitPolicy() == null)
+                || old.rateRules().size() != next.rateRules().size()) return false;
+        for (int i = 0; i < old.rateRules().size(); i++) {
+            if (!old.rateRules().get(i).policyId().equals(next.rateRules().get(i).policyId())) return false;
+        }
+        return true;
     }
 
     public Admission tryAcquire() {
@@ -99,7 +111,9 @@ public final class LocalGuard {
         }
     }
 
-    /** 同资源、同规则身份的参数更新；所有转换成功后才一起安装，不执行远端发布。 */
+    /**
+     * 同资源、同规则身份的参数更新；所有转换成功后才一起安装，不执行远端发布。
+     */
     public PolicyUpdate update(long expectedRevision, LocalPolicy next) {
         Objects.requireNonNull(next, "next");
         if (expectedRevision < 0) throw new IllegalArgumentException("expectedRevision 不得为负");
@@ -170,15 +184,5 @@ public final class LocalGuard {
 
     private PolicyUpdate rejectedUpdate(PolicyUpdate.Status reason) {
         return new PolicyUpdate(reason, snapshot);
-    }
-
-    private static boolean sameIdentity(LocalPolicy old, LocalPolicy next) {
-        if (!old.resourceKey().equals(next.resourceKey()) || !old.policyId().equals(next.policyId())
-                || (old.circuitPolicy() == null) != (next.circuitPolicy() == null)
-                || old.rateRules().size() != next.rateRules().size()) return false;
-        for (int i = 0; i < old.rateRules().size(); i++) {
-            if (!old.rateRules().get(i).policyId().equals(next.rateRules().get(i).policyId())) return false;
-        }
-        return true;
     }
 }

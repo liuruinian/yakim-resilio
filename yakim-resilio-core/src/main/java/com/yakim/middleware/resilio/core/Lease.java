@@ -36,7 +36,9 @@ public final class Lease implements AutoCloseable {
         return Optional.ofNullable(outcome.get());
     }
 
-    /** 调用终止前始终保有其准入版本；后续更新不替换此句柄。 */
+    /**
+     * 调用终止前始终保有其准入版本；后续更新不替换此句柄。
+     */
     public PolicySnapshot snapshot() {
         return snapshot;
     }

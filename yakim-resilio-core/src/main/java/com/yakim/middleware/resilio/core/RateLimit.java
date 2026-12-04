@@ -3,7 +3,9 @@ package com.yakim.middleware.resilio.core;
 import java.time.Duration;
 import java.util.Objects;
 
-/** 每 period 的 permits 次平均速率；burst 包含当前请求，不表示额外突发。 */
+/**
+ * 每 period 的 permits 次平均速率；burst 包含当前请求，不表示额外突发。
+ */
 public record RateLimit(long permits, Duration period, int burst) {
     public RateLimit {
         Objects.requireNonNull(period, "period");

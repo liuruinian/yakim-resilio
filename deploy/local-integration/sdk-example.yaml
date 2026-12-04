@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sdk-example
+spec:
+  clusterIP: None
+  selector: { app: resilio-sdk-example }
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sdk-example
+spec:
+  serviceName: sdk-example
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app: resilio-sdk-example }
+  template:
+    metadata:
+      labels: { app: resilio-sdk-example }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: sdk
+          image: yakim-resilio-example-local:local
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef: { name: resilio-sdk-secrets }
+          env:
+            - name: RESILIO_PROFILE
+              value: local-integration
+            - name: RESILIO_NACOS_SERVER
+              value: nacos:8848
+            - name: RESILIO_CONTROL_PLANE
+              value: http://control-plane:8080
+            - name: RESILIO_POD_UID
+              valueFrom:
+                fieldRef: { fieldPath: metadata.uid }
+            - name: RESILIO_MIN_REVISION
+              value: '0'
+          volumeMounts:
+            - name: cache
+              mountPath: /var/lib/resilio
+            - name: seed
+              mountPath: /etc/resilio
+              readOnly: true
+          startupProbe:
+            httpGet: { path: /health/live, port: 8080 }
+            failureThreshold: 60
+            periodSeconds: 3
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health/live, port: 8080 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+      volumes:
+        - name: seed
+          configMap: { name: resilio-bootstrap-policy }
+  volumeClaimTemplates:
+    - metadata:
+        name: cache
+        labels:
+          app.kubernetes.io/part-of: yakim-resilio
+          resilio.yakim.io/environment: local-integration
+      spec:
+        storageClassName: standard
+        accessModes: [ ReadWriteOnce ]
+        resources:
+          requests: { storage: 1Gi }

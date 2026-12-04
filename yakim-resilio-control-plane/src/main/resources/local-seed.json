@@ -1,0 +1,31 @@
+{
+  "policies": [
+    {
+      "resourceKey": "demo.request",
+      "policyId": "demo-policy",
+      "mode": "LOCAL",
+      "maxConcurrentCalls": 8,
+      "rateRules": [
+        {
+          "policyId": "demo-rate",
+          "permits": 100,
+          "periodNanos": 1000000000,
+          "burst": 20
+        }
+      ],
+      "circuit": {
+        "windowType": "COUNT",
+        "windowSize": 10,
+        "bucketNanos": 0,
+        "minCalls": 5,
+        "failureRateBps": 5000,
+        "slowCallRateBps": 5000,
+        "slowCallNanos": 100000000,
+        "openNanos": 1000000000,
+        "openJitterNanos": 0,
+        "halfOpenMaxCalls": 2,
+        "halfOpenMaxNanos": 3000000000
+      }
+    }
+  ]
+}

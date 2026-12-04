@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: resilio-local-settings
+  namespace: yakim-resilio-local
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+data:
+  SPRING_PROFILES_ACTIVE: local-integration
+  RESILIO_DB_URL: jdbc:postgresql://postgres-client:5432/resilio?connectTimeout=3&socketTimeout=10
+  RESILIO_DB_USERNAME: resilio_app
+  RESILIO_NACOS_SERVER: nacos:8848
+  RESILIO_NACOS_USERNAME: resilio-publisher
+  RESILIO_MANAGEMENT_ADDRESS: 0.0.0.0
+  LOGGING_LEVEL_COM_ALIBABA_NACOS: WARN

@@ -20,7 +20,9 @@ import static com.yakim.middleware.resilio.testkit.LocalGovernanceTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CircuitBreakerTest {
-    static Duration ns(long value) { return Duration.ofNanos(value); }
+    static Duration ns(long value) {
+        return Duration.ofNanos(value);
+    }
 
     static CircuitPolicy count(int size, int min, int failureBps, int probes) {
         return new CircuitPolicy(CircuitPolicy.WindowType.COUNT, size, Duration.ZERO,

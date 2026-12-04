@@ -2,10 +2,10 @@ package com.yakim.middleware.resilio.core;
 
 import static com.yakim.middleware.resilio.core.CircuitStatus.State.*;
 
-/** 资源屏障内的状态机；物理探针占用独立于 epoch，不因恢复或重配置清零。 */
+/**
+ * 资源屏障内的状态机；物理探针占用独立于 epoch，不因恢复或重配置清零。
+ */
 final class CircuitBreaker {
-    record Permit(Object epoch, boolean probe) { }
-
     private CircuitPolicy policy;
     private CircuitWindow window;
     private CircuitStatus.State state = CLOSED;
@@ -14,7 +14,6 @@ final class CircuitBreaker {
     private int physicalProbes;
     private int currentProbes;
     private int successes;
-
     CircuitBreaker(CircuitPolicy policy) {
         this.policy = policy;
         this.window = new CircuitWindow(policy);
@@ -44,7 +43,9 @@ final class CircuitBreaker {
         return permit;
     }
 
-    /** 准入失败、未执行业务或无法计时，只归还占用，不制造成功样本。 */
+    /**
+     * 准入失败、未执行业务或无法计时，只归还占用，不制造成功样本。
+     */
     void abandon(Permit permit) {
         if (permit == null || !permit.probe()) return;
         physicalProbes--;
@@ -101,5 +102,8 @@ final class CircuitBreaker {
     private void newEpoch() {
         epoch = new Object();
         currentProbes = successes = 0;
+    }
+
+    record Permit(Object epoch, boolean probe) {
     }
 }

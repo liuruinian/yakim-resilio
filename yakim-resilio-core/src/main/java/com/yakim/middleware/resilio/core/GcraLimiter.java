@@ -27,13 +27,15 @@ public final class GcraLimiter {
         this.theoreticalArrival = new AtomicLong(arrival);
     }
 
-    /** 0 表示本次已扣额准入；正值表示拒绝及最早重试等待纳秒，不预约未来额度。 */
+    /**
+     * 0 表示本次已扣额准入；正值表示拒绝及最早重试等待纳秒，不预约未来额度。
+     */
     public long tryAcquire() {
         return tryAcquireAt(clock.nanoTime());
     }
 
     long tryAcquireAt(long now) {
-        for (;;) {
+        for (; ; ) {
             long previous = theoreticalArrival.get();
             long debt = previous - now;
             if (debt > tolerance) {
@@ -47,7 +49,9 @@ public final class GcraLimiter {
         }
     }
 
-    /** 仅供 Guard 在屏障内预计算，不改动本实例；null 表示转换超出安全范围。 */
+    /**
+     * 仅供 Guard 在屏障内预计算，不改动本实例；null 表示转换超出安全范围。
+     */
     GcraLimiter reconfigured(RateLimit next, long now) {
         long debt = Math.max(0, theoreticalArrival.get() - now);
         BigInteger divisor = BigInteger.valueOf(interval);

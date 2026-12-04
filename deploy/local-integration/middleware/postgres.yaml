@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: None
+  selector:
+    app: resilio-postgres
+  ports:
+    - name: postgres
+      port: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-client
+spec:
+  selector:
+    app: resilio-postgres
+  ports:
+    - name: postgres
+      port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: resilio-postgres
+  template:
+    metadata:
+      labels:
+        app: resilio-postgres
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: resilio
+            - name: POSTGRES_USER
+              value: resilio_owner
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: resilio-local-credentials
+                  key: db-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: '1', memory: 1Gi }
+          startupProbe:
+            exec:
+              command: [ pg_isready, -U, resilio_owner, -d, resilio ]
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: [ pg_isready, -U, resilio_owner, -d, resilio ]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: [ pg_isready, -U, resilio_owner, -d, resilio ]
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/part-of: yakim-resilio
+          resilio.yakim.io/environment: local-integration
+      spec:
+        accessModes: [ ReadWriteOnce ]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 5Gi

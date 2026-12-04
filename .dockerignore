@@ -1,0 +1,10 @@
+**
+!yakim-resilio-control-plane/
+!yakim-resilio-control-plane/target/
+!yakim-resilio-control-plane/target/yakim-resilio-control-plane-0.1.0-SNAPSHOT.jar
+!yakim-resilio-example-local/
+!yakim-resilio-example-local/target/
+!yakim-resilio-example-local/target/yakim-resilio-example-local-0.1.0-SNAPSHOT.jar
+!deploy/
+!deploy/local-integration/
+!deploy/local-integration/Dockerfile

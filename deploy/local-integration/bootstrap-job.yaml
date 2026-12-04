@@ -1,0 +1,32 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: resilio-bootstrap-BUILD_ID
+  namespace: yakim-resilio-local
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: yakim-resilio-control-plane:local
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef: { name: resilio-local-settings }
+            - secretRef: { name: resilio-control-secrets }
+          env:
+            - name: RESILIO_ACTION
+              value: bootstrap
+          resources:
+            requests: { cpu: 250m, memory: 384Mi }
+            limits: { cpu: '1', memory: 768Mi }

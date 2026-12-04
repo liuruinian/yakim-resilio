@@ -1,0 +1,34 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: resilio-migrate-BUILD_ID
+  namespace: yakim-resilio-local
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: migration
+          image: yakim-resilio-control-plane:local
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef: { name: resilio-local-settings }
+            - secretRef: { name: resilio-migration-secrets }
+          env:
+            - name: RESILIO_ACTION
+              value: migrate
+            - name: RESILIO_DB_USERNAME
+              value: resilio_owner
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: '1', memory: 512Mi }

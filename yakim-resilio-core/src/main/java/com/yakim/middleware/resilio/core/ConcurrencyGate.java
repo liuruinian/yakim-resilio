@@ -2,10 +2,12 @@ package com.yakim.middleware.resilio.core;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** 无等待队列的并发令牌；释放权仅交给准入流程及 Lease。 */
+/**
+ * 无等待队列的并发令牌；释放权仅交给准入流程及 Lease。
+ */
 final class ConcurrencyGate {
-    private int limit;
     private final AtomicInteger active = new AtomicInteger();
+    private int limit;
 
     ConcurrencyGate(int limit) {
         if (limit <= 0) {
@@ -15,7 +17,7 @@ final class ConcurrencyGate {
     }
 
     boolean tryAcquire() {
-        for (;;) {
+        for (; ; ) {
             int current = active.get();
             if (current >= limit) {
                 return false;
@@ -26,7 +28,9 @@ final class ConcurrencyGate {
         }
     }
 
-    /** 由资源屏障串行调用；降低上限不得撤销真实在途占用。 */
+    /**
+     * 由资源屏障串行调用；降低上限不得撤销真实在途占用。
+     */
     void reconfigure(int nextLimit) {
         limit = nextLimit;
     }
