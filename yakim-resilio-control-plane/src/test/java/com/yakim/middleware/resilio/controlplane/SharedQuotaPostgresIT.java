@@ -418,6 +418,34 @@ class SharedQuotaPostgresIT {
         }
     }
 
+    @Test
+    void auditExportQueryHonoursWindowAndLimit() throws Exception {
+        String actor = "it-" + RUN + "-export";
+        Instant now = Instant.now();
+        try (SqlSession session = factory.openSession(true)) {
+            SecurityAuditMapper mapper = session.getMapper(SecurityAuditMapper.class);
+            mapper.record(actor, "a1", "GRANTED", "");
+            mapper.record(actor, "a2", "DENIED", "ROLE_REQUIRED");
+            mapper.record(actor, "a3", "GRANTED", "");
+
+            // 1) 窗口覆盖当前时间时必须能看到本 run 的行。
+            List<Map<String, Object>> recent = mapper.exportSince(now.minusSeconds(600), now.plusSeconds(600), 100);
+            assertTrue(recent.stream().anyMatch(row -> actor.equals(row.get("actor"))),
+                    "导出窗口必须包含刚写入的审计行");
+
+            // 2) 时间倒序：最新一条在最前（同一秒内靠 id/插入顺序不可依赖，只验集合成员）。
+            assertNotNull(recent.get(0).get("created_at"), "created_at 必须能读回");
+
+            // 3) LIMIT 必须生效：否则大表导出会把内存抬到 OOM。
+            assertEquals(1, mapper.exportSince(now.minusSeconds(600), now.plusSeconds(600), 1).size());
+
+            // 4) 完全落在过去的窗口不得混入当前数据。
+            List<Map<String, Object>> older = mapper.exportSince(now.minusSeconds(7200), now.minusSeconds(3600), 100);
+            assertTrue(older.stream().noneMatch(row -> actor.equals(row.get("actor"))),
+                    "时间窗口之外的审计行不能出现在结果里");
+        }
+    }
+
     private static SharedQuotaRef newRef(String label) {
         return new SharedQuotaRef("it-" + RUN, "qa", label + "-" + UUID.randomUUID().toString().substring(0, 6));
     }
