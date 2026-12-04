@@ -20,6 +20,8 @@ import static com.yakim.middleware.resilio.controlplane.domain.CommandRejected.K
 @Service
 @Profile("local-integration")
 public class MachineService {
+    /** 发布链路的操作名，与 RBAC 配置里的 action 对齐。 */
+    public static final String RELEASE_WRITE = "release:write";
     private final ReleaseStore store;
     private final LocalIntegration settings;
     private final AdminAuthorizer authorizer;
@@ -46,9 +48,14 @@ public class MachineService {
         return MessageDigest.isEqual(RuleCodec.sha256(a).getBytes(StandardCharsets.US_ASCII), RuleCodec.sha256(b).getBytes(StandardCharsets.US_ASCII));
     }
 
-    /** 管理面鉴权交给 AdminAuthorizer：默认静态令牌，可切换为 OIDC + RBAC，调用方无需改动。 */
+    /** 发布类端点默认写权限；共享配额等其它端点用重载传入自己的操作。 */
     public Principal admin(String authorization) {
-        return authorizer.authorize(authorization);
+        return admin(authorization, RELEASE_WRITE);
+    }
+
+    /** 管理面鉴权交给 AdminAuthorizer：默认静态令牌，可切换为 OIDC + RBAC。 */
+    public Principal admin(String authorization, String action) {
+        return authorizer.authorize(authorization, action);
     }
 
     @Transactional

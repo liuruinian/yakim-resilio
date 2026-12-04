@@ -122,28 +122,43 @@ class OidcAuthorizerTest {
     @Test
     void authorizerSeparatesUntrustedTokenFromInsufficientRole() {
         OidcAuthorizer authorizer = new OidcAuthorizer(verifier,
-                RbacPolicy.of(Map.of("release:write", Set.of("resilio-admin"))), "release:write");
+                RbacPolicy.of(Map.of("release:write", Set.of("resilio-admin"))));
 
         String adminToken = idp.token(claims().put("roles", java.util.List.of("resilio-admin")).build());
-        assertEquals("user-42", authorizer.authorize("Bearer " + adminToken).subject());
+        assertEquals("user-42", authorizer.authorize("Bearer " + adminToken, "release:write").subject());
 
         // 令牌可信但无权限 → 403，客户端重试无意义
         String readerToken = idp.token(claims().put("roles", java.util.List.of("resilio-reader")).build());
         CommandRejected forbidden = assertThrows(CommandRejected.class,
-                () -> authorizer.authorize("Bearer " + readerToken));
+                () -> authorizer.authorize("Bearer " + readerToken, "release:write"));
         assertEquals(CommandRejected.Kind.FORBIDDEN, forbidden.kind());
 
         // 令牌不可信 → 401，客户端应重新取令牌
         CommandRejected unauthorized = assertThrows(CommandRejected.class,
-                () -> authorizer.authorize("Bearer forged.token.here"));
+                () -> authorizer.authorize("Bearer forged.token.here", "release:write"));
         assertEquals(CommandRejected.Kind.UNAUTHORIZED, unauthorized.kind());
         assertEquals("MALFORMED_HEADER", unauthorized.getMessage());
     }
 
     @Test
+    void eachEndpointDeclaresItsOwnAction() {
+        // 只授权 release:write 的角色，必须做不了 quota:write——按端点细分权限的意义就在这里。
+        OidcAuthorizer authorizer = new OidcAuthorizer(verifier,
+                RbacPolicy.of(Map.of("release:write", Set.of("resilio-admin"))));
+        String token = idp.token(claims().put("roles", java.util.List.of("resilio-admin")).build());
+
+        assertEquals("user-42", authorizer.authorize("Bearer " + token, "release:write").subject());
+        CommandRejected denied = assertThrows(CommandRejected.class,
+                () -> authorizer.authorize("Bearer " + token, "quota:write"));
+        assertEquals(CommandRejected.Kind.FORBIDDEN, denied.kind());
+        assertEquals("ROLE_REQUIRED", denied.getMessage());
+    }
+
+    @Test
     void missingBearerIsRejectedBeforeAnyVerification() {
-        OidcAuthorizer authorizer = new OidcAuthorizer(verifier, RbacPolicy.of(Map.of()), "release:write");
-        CommandRejected rejected = assertThrows(CommandRejected.class, () -> authorizer.authorize("Basic abc"));
+        OidcAuthorizer authorizer = new OidcAuthorizer(verifier, RbacPolicy.of(Map.of()));
+        CommandRejected rejected = assertThrows(CommandRejected.class,
+                () -> authorizer.authorize("Basic abc", "release:write"));
         assertEquals("BEARER_REQUIRED", rejected.getMessage());
     }
 

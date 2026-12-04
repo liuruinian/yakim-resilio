@@ -1,12 +1,14 @@
 package com.yakim.middleware.resilio.controlplane.security;
 
 import com.yakim.middleware.resilio.controlplane.domain.AdminAuthorizer;
+import com.yakim.middleware.resilio.controlplane.domain.AuditStore;
 import com.yakim.middleware.resilio.controlplane.domain.LocalIntegration;
 import com.yakim.middleware.resilio.controlplane.domain.ReleaseStore;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -29,9 +31,9 @@ public class SecurityConfiguration {
 
     @Bean
     @ConditionalOnProperty(prefix = "resilio.security", name = "enabled", havingValue = "false", matchIfMissing = true)
-    public AdminAuthorizer staticAdminAuthorizer(LocalIntegration settings, ReleaseStore store) {
-        return new StaticAdminAuthorizer(settings.adminToken(), settings.appToken(),
-                tokenHash -> store.session((String) tokenHash));
+    public AdminAuthorizer staticAdminAuthorizer(LocalIntegration settings, ReleaseStore store, AuditStore audit) {
+        return new AuditingAdminAuthorizer(new StaticAdminAuthorizer(settings.adminToken(), settings.appToken(),
+                tokenHash -> store.session((String) tokenHash)), audit);
     }
 
     @Bean
@@ -40,8 +42,9 @@ public class SecurityConfiguration {
             @Value("${resilio.security.issuer}") String issuer,
             @Value("${resilio.security.audience}") String audience,
             @Value("${resilio.security.jwks-uri}") String jwksUri,
-            @Value("${resilio.security.action:release:write}") String action,
-            @Value("${resilio.security.roles:resilio-admin}") String roles) {
+            @Value("${resilio.security.actions:release:write}") String actions,
+            @Value("${resilio.security.roles:resilio-admin}") String roles,
+            AuditStore audit) {
         JwksSource source = new HttpJwksSource(URI.create(jwksUri));
         // 5 分钟刷新一次 JWKS：既能让轮换生效，又不会让每个请求都去请求 IdP。
         var provider = new CachingJwksProvider(source, Duration.ofMinutes(5), Instant::now);
@@ -49,6 +52,12 @@ public class SecurityConfiguration {
         Set<String> allowedRoles = Arrays.stream(roles.split(","))
                 .map(String::trim).filter(role -> !role.isEmpty()).collect(Collectors.toSet());
         if (allowedRoles.isEmpty()) throw new IllegalStateException("resilio.security.roles 不能为空");
-        return new OidcAuthorizer(verifier, RbacPolicy.of(Map.of(action, allowedRoles)), action);
+        // 逐个操作授权：没列进来的操作会被 RbacPolicy 默认拒绕，而不是随主权限一起放行。
+        Map<String, Set<String>> table = new LinkedHashMap<>();
+        for (String action : actions.split(",")) {
+            if (!action.isBlank()) table.put(action.trim(), allowedRoles);
+        }
+        if (table.isEmpty()) throw new IllegalStateException("resilio.security.actions 不能为空");
+        return new AuditingAdminAuthorizer(new OidcAuthorizer(verifier, RbacPolicy.of(table)), audit);
     }
 }

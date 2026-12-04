@@ -6,10 +6,12 @@ package com.yakim.middleware.resilio.controlplane.domain;
  */
 public interface AdminAuthorizer {
     /**
+     * @param action 本次调用要执行的操作；由调用点传入，而不是焊在 bean 上——
+     *               一个进程里有多个端点时，单个全局 action 等于所有端点共用一个权限点
      * @return 通过鉴权的主体
      * @throws CommandRejected 未通过（保持既有错误码语义，便于既有客户端行为不变）
      */
-    Principal authorize(String authorization);
+    Principal authorize(String authorization, String action);
 
     /**
      * 解析 Bearer 头。两种实现共用同一份解析，避免一个实现的宽松长尾变成绕过入口。

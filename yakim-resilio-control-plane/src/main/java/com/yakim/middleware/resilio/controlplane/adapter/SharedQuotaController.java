@@ -26,6 +26,9 @@ import org.springframework.web.bind.annotation.RestController;
 @Profile("local-integration")
 @ConditionalOnProperty(prefix = "resilio.shared-quota", name = "enabled", havingValue = "true")
 public class SharedQuotaController {
+    /** 与 RBAC 配置的 action 对齐；改权限只需改配置，不用改代码。 */
+    private static final String QUOTA_WRITE = "quota:write";
+    private static final String QUOTA_READ = "quota:read";
     private final SharedQuotaService quotas;
     private final MachineService machines;
 
@@ -36,7 +39,7 @@ public class SharedQuotaController {
 
     @PostMapping("/api/v1/shared-quotas")
     public ResponseEntity<?> publish(HttpServletRequest request) throws IOException {
-        machines.admin(request.getHeader("Authorization"));
+        machines.admin(request.getHeader("Authorization"), QUOTA_WRITE);
         return ResponseEntity.accepted().body(quotas.publish(spec(body(request))));
     }
 
@@ -44,7 +47,7 @@ public class SharedQuotaController {
     @PostMapping("/api/v1/shared-quotas/project")
     public Object project(HttpServletRequest request,
                           @RequestParam(value = "limit", defaultValue = "50") int limit) {
-        machines.admin(request.getHeader("Authorization"));
+        machines.admin(request.getHeader("Authorization"), QUOTA_WRITE);
         return quotas.project(limit);
     }
 
@@ -53,7 +56,7 @@ public class SharedQuotaController {
                                   @PathVariable("domain") String domain,
                                   @PathVariable("quotaId") String quotaId,
                                   HttpServletRequest request) {
-        machines.admin(request.getHeader("Authorization"));
+        machines.admin(request.getHeader("Authorization"), QUOTA_READ);
         Object view = quotas.find(new SharedQuotaRef(environment, domain, quotaId));
         return view == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(view);
     }

@@ -16,26 +16,23 @@ import java.util.function.Supplier;
 public final class OidcAuthorizer implements AdminAuthorizer {
     private final JwtVerifier verifier;
     private final RbacPolicy policy;
-    private final String requiredAction;
     private final Supplier<Instant> clock;
 
-    public OidcAuthorizer(JwtVerifier verifier, RbacPolicy policy, String requiredAction) {
-        this(verifier, policy, requiredAction, Instant::now);
+    public OidcAuthorizer(JwtVerifier verifier, RbacPolicy policy) {
+        this(verifier, policy, Instant::now);
     }
 
-    public OidcAuthorizer(JwtVerifier verifier, RbacPolicy policy, String requiredAction,
-                          Supplier<Instant> clock) {
-        if (requiredAction == null || requiredAction.isBlank()) {
-            throw new IllegalArgumentException("必须声明该端点需要的操作权限");
-        }
+    public OidcAuthorizer(JwtVerifier verifier, RbacPolicy policy, Supplier<Instant> clock) {
         this.verifier = verifier;
         this.policy = policy;
-        this.requiredAction = requiredAction;
         this.clock = clock;
     }
 
     @Override
-    public Principal authorize(String authorization) {
+    public Principal authorize(String authorization, String action) {
+        if (action == null || action.isBlank()) {
+            throw new IllegalArgumentException("调用方必须声明本次操作");
+        }
         String token = AdminAuthorizer.bearerToken(authorization);
         Principal principal;
         try {
@@ -44,7 +41,7 @@ public final class OidcAuthorizer implements AdminAuthorizer {
             // 只回稳定原因码，不回令牌内容或公钥信息。
             throw new CommandRejected(CommandRejected.Kind.UNAUTHORIZED, rejected.reason());
         }
-        if (!policy.permits(principal, requiredAction)) {
+        if (!policy.permits(principal, action)) {
             throw new CommandRejected(CommandRejected.Kind.FORBIDDEN, "ROLE_REQUIRED");
         }
         return principal;

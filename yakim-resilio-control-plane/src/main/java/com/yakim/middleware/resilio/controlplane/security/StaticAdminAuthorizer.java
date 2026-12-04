@@ -26,7 +26,8 @@ public final class StaticAdminAuthorizer implements AdminAuthorizer {
     }
 
     @Override
-    public Principal authorize(String authorization) {
+    public Principal authorize(String authorization, String action) {
+        // 开发模式令牌没有角色概念，action 仅用于审计，不参与判定。
         String token = AdminAuthorizer.bearerToken(authorization);
         if (equal(token, adminToken)) return Principal.development("static-admin-token");
         // 应用令牌与 SDK 会话都不是管理员：明确区分 403 与 401，避免客户端反复重试。
