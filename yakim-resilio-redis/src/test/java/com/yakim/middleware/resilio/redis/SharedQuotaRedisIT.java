@@ -231,6 +231,38 @@ class SharedQuotaRedisIT {
         assertEquals(-2L, reactiveGuard.publish(ref, config(3, 5, 1_000_000, 3), 2).block());
     }
 
+    @Test
+    void reactiveGateDispatchesByTheRuleOwnPolicy() {
+        // 同一个 ref、同样的「无配置」故障，两种策略必须给出不同结论。
+        // 如果实现里写死了一种策略，这里立刻会红。
+        SharedQuotaRef ref = freshRef();
+        var gate = new RuleBasedReactiveSharedQuotaGate(KEYS, new ReactiveSharedQuotaStore(reactiveTemplate), null);
+
+        QuotaDecision closed = gate.decide(new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(
+                ref, QuotaFailurePolicy.FAIL_CLOSED), "alice").block();
+        assertEquals("SHARED_QUOTA_UNAVAILABLE", ((QuotaDecision.Rejected) closed).reason());
+
+        QuotaDecision fallback = gate.decide(new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(
+                ref, QuotaFailurePolicy.LOCAL_FALLBACK), "alice").block();
+        assertEquals("LOCAL_FALLBACK_NOT_CONFIGURED", ((QuotaDecision.Rejected) fallback).reason(),
+                "LOCAL_FALLBACK 缺保底速率时必须拒绝，不能静默放量");
+    }
+
+    @Test
+    void reactiveGateEnforcesBurstAgainstRealLua() {
+        SharedQuotaRef ref = freshRef();
+        var evaluator = new SharedQuotaEvaluator(KEYS, new RedisSharedQuotaStore(template));
+        assertEquals(PublishOutcome.APPLIED, evaluator.publish(ref, config(1, 5, 1_000_000, 2), -1));
+
+        var gate = new RuleBasedReactiveSharedQuotaGate(KEYS, new ReactiveSharedQuotaStore(reactiveTemplate), null);
+        var rule = new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(ref, QuotaFailurePolicy.FAIL_CLOSED);
+
+        assertEquals(new QuotaDecision.Allowed(1), gate.decide(rule, "alice").block());
+        assertEquals(new QuotaDecision.Allowed(1), gate.decide(rule, "alice").block());
+        assertInstanceOf(QuotaDecision.Limited.class, gate.decide(rule, "alice").block(),
+                "响应式路径必须与阻塞路径共享同一份 Lua 语义");
+    }
+
     private static SharedQuotaGuard blockingGuard(QuotaFailurePolicy policy,
                                                   java.util.function.Function<SharedQuotaRef,
                                                           com.yakim.middleware.resilio.core.RateLimit> rates) {

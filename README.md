@@ -41,7 +41,7 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 225 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 16、Gateway 12、CircuitBreaker 20、starter 13、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+现有 229 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 16、Gateway 12、CircuitBreaker 20、starter 17、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
 至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
 信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
@@ -314,7 +314,7 @@ python scripts/local-integration.py quota-gate
 python scripts/local-integration.py redis-gate
 ```
 
-该项 11 条用例覆盖突发与等待、20 并发不超额、主体隔离与 TTL、一个步长后恢复、epoch 单调/并发冲突、收紧配置不白送突发、算法标签迁移、缺失配置与 Redis 不可达的策略行为、响应式与阻塞语义一致。缺少 `RESILIO_TEST_REDIS_URI` 时测试直接失败，不会静默跳过。
+该项 13 条用例覆盖突发与等待、20 并发不超额、主体隔离与 TTL、一个步长后恢复、epoch 单调/并发冲突、收紧配置不白送突发、算法标签迁移、缺失配置与 Redis 不可达的策略行为、响应式与阻塞语义一致、响应式投影，以及**响应式门面按规则自带策略分派**（FAIL_CLOSED 与 LOCAL_FALLBACK 给出不同结论）。缺少 `RESILIO_TEST_REDIS_URI` 时测试直接失败，不会静默跳过。
 
 详细路线见 [实施方案](yakim-resilio_自研治理框架实施方案.md)。方案中的宿主项目与本地文件链接属于设计依据，并非本仓库的运行依赖。
 
