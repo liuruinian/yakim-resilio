@@ -1,5 +1,7 @@
 package com.yakim.middleware.resilio.controlplane;
 
+import com.yakim.middleware.resilio.controlplane.security.StaticAdminAuthorizer;
+
 import com.yakim.middleware.resilio.controlplane.app.*;
 import com.yakim.middleware.resilio.controlplane.domain.*;
 import com.yakim.middleware.resilio.controlplane.infrastructure.OutboxWorker;
@@ -29,13 +31,19 @@ class LocalReleaseTest {
                 List.of(new RuleDocument.Rate("demo-rate", 1, 1000, 1)), null)));
     }
 
+    private MachineService machines() {
+        // 默认走静态开发令牌鉴权；OIDC 路径由 OidcAuthorizerTest 覆盖。
+        return new MachineService(store, settings, new StaticAdminAuthorizer(
+                settings.adminToken(), settings.appToken(), tokenHash -> store.session((String) tokenHash)));
+    }
+
     private String wire(long revision) {
         return RuleCodec.write(RuleCodec.sign(SCOPE, revision, policy(), KEY_ID, settings.privateKey()));
     }
 
     @Test
     void adminAndApplicationCredentialsCannotBeInterchanged() {
-        var machines = new MachineService(store, settings);
+        var machines = machines();
         assertDoesNotThrow(() -> machines.admin("Bearer " + settings.adminToken()));
         assertEquals(CommandRejected.Kind.UNAUTHORIZED, assertThrows(CommandRejected.class, () -> machines.admin(null)).kind());
         assertEquals(CommandRejected.Kind.FORBIDDEN, assertThrows(CommandRejected.class,
@@ -47,7 +55,7 @@ class LocalReleaseTest {
 
     @Test
     void registrationStoresOnlySessionDigest() {
-        var machines = new MachineService(store, settings);
+        var machines = machines();
         when(store.lockApplication(APP_ID)).thenReturn(Map.of("initialized", true, "revision", 7L));
         var request = new SdkMessages.Register(SCOPE, UUID.randomUUID().toString(), UUID.randomUUID().toString(), List.of(RuleCodec.CAPABILITY));
         var result = machines.register("Bearer " + settings.appToken(), request);
@@ -60,7 +68,7 @@ class LocalReleaseTest {
 
     @Test
     void ackMustMatchSessionTargetAndChecksum() {
-        var machines = new MachineService(store, settings);
+        var machines = machines();
         String pod = UUID.randomUUID().toString(), boot = UUID.randomUUID().toString();
         String token = "s".repeat(48), instance = UUID.randomUUID().toString(), release = UUID.randomUUID().toString();
         when(store.session(RuleCodec.sha256(token))).thenReturn(Map.of("appId", APP_ID, "id", instance, "podUid", pod, "bootId", boot));

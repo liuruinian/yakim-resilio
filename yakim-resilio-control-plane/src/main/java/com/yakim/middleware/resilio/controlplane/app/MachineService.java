@@ -22,11 +22,13 @@ import static com.yakim.middleware.resilio.controlplane.domain.CommandRejected.K
 public class MachineService {
     private final ReleaseStore store;
     private final LocalIntegration settings;
+    private final AdminAuthorizer authorizer;
     private final SecureRandom random = new SecureRandom();
 
-    public MachineService(ReleaseStore store, LocalIntegration settings) {
+    public MachineService(ReleaseStore store, LocalIntegration settings, AdminAuthorizer authorizer) {
         this.store = store;
         this.settings = settings;
+        this.authorizer = authorizer;
     }
 
     private static void scope(RuleDocument.Scope scope) {
@@ -44,13 +46,9 @@ public class MachineService {
         return MessageDigest.isEqual(RuleCodec.sha256(a).getBytes(StandardCharsets.US_ASCII), RuleCodec.sha256(b).getBytes(StandardCharsets.US_ASCII));
     }
 
-    public void admin(String authorization) {
-        String token = token(authorization);
-        if (equal(token, settings.adminToken())) return;
-        if (equal(token, settings.appToken()) || store.session(RuleCodec.sha256(token)) != null) {
-            throw new CommandRejected(FORBIDDEN, "ADMIN_REQUIRED");
-        }
-        throw new CommandRejected(UNAUTHORIZED, "INVALID_CREDENTIAL");
+    /** 管理面鉴权交给 AdminAuthorizer：默认静态令牌，可切换为 OIDC + RBAC，调用方无需改动。 */
+    public Principal admin(String authorization) {
+        return authorizer.authorize(authorization);
     }
 
     @Transactional

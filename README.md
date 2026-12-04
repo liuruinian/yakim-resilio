@@ -41,7 +41,7 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 229 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 16、Gateway 12、CircuitBreaker 20、starter 17、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+现有 239 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 16、Gateway 12、CircuitBreaker 20、starter 17、共享配额 28、控制面 23）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
 至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
 信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
@@ -219,6 +219,32 @@ resilioCircuitBreakerFactory.configure(b -> b
 - **响应式语义**：`Mono`/`Flux` 每订阅独立取额，`CANCEL` 只记 CANCELLED 不计失败。
 - **比例单位**：对外是百分比（0~100]，转换到内核基点时夹到 1~10000，0 不会被当作“禁用”。
 - 未做：按响应码/业务码自动判定失败（由调用方决定是否计入）、`maxWaitDurationInHalfOpenState=0`（内核要求正值）、与签名快照统一的出站阈值（当前走 Spring Cloud 标准配置）。
+
+## 控制面鉴权（OIDC + RBAC）
+
+默认沿用静态开发令牌（与既有验收行为一致）；显式开启后改用 OIDC 访问令牌：
+
+```yaml
+resilio:
+  security:
+    enabled: true
+    issuer: https://idp.example/realms/resilio
+    audience: resilio-control-plane
+    jwks-uri: https://idp.example/realms/resilio/protocol/openid-connect/certs
+    action: release:write        # 该端点需要的操作
+    roles: resilio-admin         # 允许的角色，逗号分隔
+```
+
+行为边界：
+
+- **只支持 RS256，且算法在验签前固定**：不让令牌头里的 `alg` 决定验签方式，避开 `alg=none` 与 HS256 密钥混淆两类绕过（已有专门用例）。
+- **角色只认 `roles` 声明**：不把 `scope` 当角色，否则 scope 与角色的权限面会失控。
+- **验签失败 401、权限不足 403**：混成一个码会让客户端在无权限时反复刷新令牌，把 IdP 打满。
+- **未声明的操作默认拒绝**：新增端点忘了配角色时结果是 403，而不是默认放行。
+- **JWKS 刷新失败沿用上一次成功的公钥**：令牌本身有 `exp`，风险有限；首次取不到公钥则直接失败。
+- 未做：真实 IdP 的发现文档（`/.well-known/openid-configuration`）、密钥轮换演练、多算法协商、刷新令牌与控制台登录、拒绝审计落库。
+
+验证方式是用 JDK 生成的 RSA 密钥对 + `com.sun.net.httpserver` 曝出的 JWKS 充当测试 IdP，令牌全部真签真验；篡改载荷、过期、错 issuer/audience、未知 kid、`alg=none` 均被拒。
 
 ## 共享配额（Redis）
 
