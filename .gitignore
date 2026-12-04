@@ -1,5 +1,6 @@
 **/target/
 .idea/
+.qoder/
 .vscode/
 *.iml
 *.log
