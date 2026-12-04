@@ -1,0 +1,716 @@
+# yakim-resilio（瑞希利奥）详细技术实施方案
+
+## 一、方案结论与首期范围
+
+建议将 yakim-resilio 定位为：**纯 Java 轻量治理内核＋Spring 生态适配器＋独立治理控制面**。
+
+项目名称统一为 `yakim-resilio`，GitHub 仓库为 <https://github.com/liuruinian/yakim-resilio>，Maven 模块及制品采用 `yakim-resilio-*` 前缀。
+
+统一 Maven groupId：`com.yakim.middleware.resilio`。Java 包名、`RESILIO_*` 环境变量、数据库 schema、配置协议命名及宿主桥接模块命名保持原约定；本地工作目录仍为 `e:\resilio`。
+
+根据已确认的需求，V1 同时交付：
+
+- 本地限流、Redis 集群共享限流、熔断、并发隔离、超时协同与业务降级扩展。
+- 编程式、注解式、Spring MVC、WebFlux、Spring Cloud Gateway、OpenFeign 接入。
+- 完整治理平台：资源发现、规则管理、校验模拟、审批、灰度发布、实例 ACK、回滚、监控、告警、权限与审计。
+- Kubernetes Helm 部署、本地集群验证、滚动升级和故障演练。
+- scoc-service 的渐进接入、旧能力兼容与回退方案。
+
+配额采用双模式：默认 `LOCAL`，关键资源按需启用 `REDIS_SHARED`。**治理平台和集群限流都属于首期，不后置到 V2。**
+
+“更轻、更好用、更高性能”是需要测试证明的目标，不是已经成立的结论。Sentinel 本身也支持轻量嵌入、信号量隔离和可选控制台，不能通过不公平对比宣称全面超越。
+
+### 1.1 轻量的具体含义
+
+1. 本地数据面无网络调用、无每请求日志、无每资源线程池。
+2. core 零第三方运行时依赖，Spring、Nacos、Redis、Reactor、监控分别按需引入。
+3. 控制面不进入业务请求路径；控制面离线不影响已经装载合法规则的本地保护。
+4. 平台首期只建设一种应用服务：Control Plane，内部包含发布工作者；前端构建产物可随服务镜像交付，不强制增加一个前端服务。
+5. 复用已有 PostgreSQL、Nacos、Redis；Prometheus/Alertmanager 未部署时，通过可选观测 profile 安装，其资源成本单独列入验收。
+6. 同时衡量 SDK 依赖体积、启动时间、运行内存、线程/连接数量和平台运维成本，不能只展示一个很小的 core JAR。
+
+### 1.2 首期明确不做
+
+不做 Service Mesh、Sidecar、Operator/CRD、多语言 SDK、多地域强一致配额、Token Server、令牌租赁、自适应限流、线程池隔离和自动重试。保留扩展接口，但不预先实现这些系统。
+
+日调用量、金额预算、短信防刷业务规则和 nonce 防重放不是通用速率限制的同义词，不能随着迁移被删除。
+
+## 二、当前项目依据与兼容基线
+
+### 2.1 已核实的技术基线
+
+| 项目 | 当前基线 | yakim-resilio 处理方式 |
+|---|---|---|
+| Java | 17 | core 使用 `--release 17`，不依赖虚拟线程 |
+| Spring Boot | 3.5.16 | 首个强制兼容目标 |
+| Spring Cloud | 2025.0.0 | 首个强制兼容目标 |
+| Spring Cloud Alibaba | 2025.0.0.0 | 只在宿主集成层考虑，不进入 core |
+| Nacos Client | 3.2.4 | 复用宿主客户端，避免重复长连接 |
+| Resilience4j | 2.2.0 | 迁移兼容对象及性能对照组 |
+| 前端 | Vue 3、Vite、TypeScript、Pinia、Reka UI、ECharts | 管理台沿用技术体系，不另换 React |
+
+依据：[根 POM](file:///e:/scoc-service/pom.xml)、[前端依赖](file:///e:/scoc-service/cmp-scoc-fe-ultimate/package.json)。
+
+Spring 官方矩阵确认 Cloud 2025.0 对应 Boot 3.5.x，Gateway/OpenFeign 4.3.x、Spring Cloud CircuitBreaker 3.3.x。精确到 Boot 3.5.16＋Cloud 2025.0.0 的兼容性仍必须通过 CI 验证，不能关闭兼容检查或偷偷更换用户指定版本。
+
+本方案不假定已知本地 K8s 版本、节点容量、StorageClass、Redis 服务端版本、Prometheus 安装情况；这些是 M0 环境清点内容。
+
+### 2.2 现有治理并非空白
+
+- 网关已有 Redis ZSET 精确滑窗，支持 IP、用户、租户及 API 组合维度。
+- common-core 已有 Redisson 分布式限流注解及 Resilience4j registry。
+- resource-server 强制传递 Resilience4j 和 Spring Cloud CircuitBreaker Resilience4j provider。
+- Feign 已启用 CircuitBreaker，存在 `FallbackFactory` 合约。
+- OpenAPI、Agent、短信模块还有独立配额与安全保护。
+- system 服务已经提供限流管理页面对应 API，直接修改 Nacos。
+
+因此 yakim-resilio 是一次**治理能力统一与迁移**，不能只新增一个 starter 后假设旧能力自然退出。
+
+需要特别处理的已有行为：
+
+1. [RateLimitGlobalFilter](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-gateway-boot-starter/src/main/java/com/tywl/cmp/scoc/common/gateway/ratelimit/RateLimitGlobalFilter.java) 采用首条匹配；[网关配置](file:///e:/scoc-service/nacos-config/local/cmp-scoc-apigateway.yaml) 首条为 `/**`，后续登录、用户、租户等精细规则会受到遮蔽。改成多规则叠加会改变实际效果，不能宣称原数字直接导入就是无损迁移。
+2. 旧过滤器使用 `Mono<Void>` 后的 `switchIfEmpty`，且 Redis 异常恢复覆盖业务链。新实现必须将准入结果与业务执行分开，并用测试保证业务链不会因空完成或业务异常被重复调用。
+3. [公共配置](file:///e:/scoc-service/nacos-config/local/application-common.yaml) 的 Feign 连接超时为 5 秒、读取超时 10 秒、TimeLimiter 15 秒。不能引入 1 秒默认超时误杀现有订单等调用。
+4. 现有 Actuator 默认只暴露 health，监控接入不能破坏已有管理端安全边界。
+
+## 三、技术路线和总体架构
+
+### 3.1 路线比较
+
+| 路线 | 收益 | 代价 | 结论 |
+|---|---|---|---|
+| 自研纯 Java 内核＋可选插件 | 语义、依赖、性能和 API 自主可控 | 并发正确性和长期维护投入最大 | 采用 |
+| 包装 Resilience4j | 交付最快，可复用成熟能力 | 无法形成自主内核优势，平台仍需自建 | 作为迁移参照，不作为内核 |
+| 独立 Token Server／Sidecar | 容易统一跨语言入口 | 增加网络路径、进程和高可用依赖 | V1 不采用 |
+
+不 fork Sentinel，不将 Resilience4j 包装后称为自研内核。第三方实现可研究、对照，不复制授权不清晰的代码。
+
+### 3.2 独立产品边界
+
+yakim-resilio 使用独立源码仓库、父 POM、发布版本和 BOM，不继承 scoc-service 父 POM，不依赖 `com.tywl.cmp.scoc`。
+
+scoc-service 拟新增 `cmp-scoc-integration/cmp-scoc-resilio-boot-starter/`，负责身份、响应格式、配置约定等桥接；该桥接继续遵守宿主项目命名和包规范，不属于通用内核。
+
+控制面采用 Spring Boot 3.5.16、PostgreSQL、MyBatis、Flyway，按包内 COLA 分层，查询与命令分离。没有必要为控制面再拆六个微服务，也不把 SDK 内核套成业务六层架构。
+
+### 3.3 数据流
+
+```text
+研发 / SRE / 审计员
+       │
+       ▼
+yakim-resilio Console ── OIDC ── scoc-auth-server
+       │
+       ▼
+yakim-resilio Control Plane（单体，多副本）
+       ├── PostgreSQL：规则、审批、发布、授权、审计、Outbox
+       ├── Outbox Worker ──► Nacos：签名规则发布物
+       ├── Outbox Worker ──► Redis：共享配额权威配置
+       └── 查询 Prometheus / 对接 Alertmanager
+                         ▲
+                         │ 注册、心跳、ACK
+业务 Pod                 │
+  MVC / WebFlux / Gateway / Feign / 注解
+                         │
+                  Admission Pipeline
+                         │
+              ┌──────────┴──────────┐
+              ▼                     ▼
+         纯 Java Core          可选 Redis 插件
+      本地限流/熔断/并发         集群共享配额
+              │
+      Micrometer 内网指标 ──► Prometheus
+
+SDK ← Nacos 订阅；本地保留 Last Good Snapshot
+```
+
+- PostgreSQL 是管理真相；Nacos 是传输及发布物，不形成双写管理源。
+- Redis 是共享配额执行权威，不是普通可随意驱逐的缓存。
+- Prometheus 存时序，不替代发布状态和审计数据库。
+- SDK 主动通信，平台不需要反向访问每个业务 Pod。
+- 控制面、Nacos 故障时，已有合法规则继续工作；Redis 故障只影响启用共享限流的规则。
+
+### 3.4 Maven 模块
+
+| 拟新增模块 | 职责 |
+|---|---|
+| `yakim-resilio-bom` | 统一 yakim-resilio 制品版本；不强行覆盖宿主全部 Spring 依赖 |
+| `yakim-resilio-core` | 资源、策略、准入协议、本地 GCRA、熔断和并发隔离，仅 JDK |
+| `yakim-resilio-reactor` | 订阅级保护、Reactor Context、终止与取消处理 |
+| `yakim-resilio-spring` | 方法注解、AOP、扩展点、启动期编译与校验 |
+| `yakim-resilio-spring-boot-autoconfigure` | 条件装配、配置元数据、诊断 |
+| `yakim-resilio-spring-boot-starter` | 最小接入聚合，不默认携带所有插件 |
+| `yakim-resilio-webmvc`、`yakim-resilio-webflux` | 分别处理 Servlet 和 Reactive 入站生命周期 |
+| `yakim-resilio-spring-cloud-gateway` | 路由资源标识、可信身份桥接、响应式拦截 |
+| `yakim-resilio-spring-cloud-circuitbreaker` | 公开 CircuitBreaker Factory API 适配及 Feign 合约 |
+| `yakim-resilio-rule-nacos` | 配置订阅、验签、版本检查、本地缓存 |
+| `yakim-resilio-redis` | Spring Data Redis 同步/异步执行适配、Lua、共享配额协议 |
+| `yakim-resilio-micrometer` | 有界指标及事件输出 |
+| `yakim-resilio-control-plane` | 管理 API、发布工作流、授权、审计、Outbox |
+| `yakim-resilio-console` | 独立 Vue 应用工程，构建产物可打包到控制面镜像 |
+| `yakim-resilio-testkit`、`yakim-resilio-benchmarks` | 虚拟时钟、契约测试、并发测试、基准 |
+
+Redis 插件复用宿主连接工厂，Nacos 插件复用可用的 `ConfigService`；条件装配必须覆盖“无 Redis、无 Reactor、无 Nacos”类路径测试。SDK 不额外开启每资源线程池或独立 HTTP 管理服务器。
+
+## 四、资源模型、规则协议与易用性
+
+### 4.1 统一概念
+
+| 概念 | 含义 |
+|---|---|
+| Resource | 被保护的操作，例如路由、Feign 方法、业务方法 |
+| Subject | 调用主体，例如租户、用户、AK、IP |
+| Policy | 限流、熔断、并发和故障策略组合 |
+| Quota | 具有稳定 ID 的配额执行域 |
+| Snapshot | 不可变、可校验的完整发布快照 |
+| Admission | 本次是否准入及结构化原因 |
+| Lease | 已准入调用的占用和完成句柄 |
+| Outcome | 原调用的成功、失败、慢调用、取消等结果 |
+
+资源名称必须低基数、稳定：Gateway 使用 routeId＋配置模板，MVC/WebFlux 使用路由模板，Feign 使用接口及方法签名。原始 URL、订单号、query、用户 ID 不能直接成为资源名。
+
+匹配模板无法在早期过滤器取得时，使用明确的路由分组；不能把尚未模板化的路径无限登记为资源。
+
+### 4.2 策略字段
+
+V1 策略至少包含：
+
+- 身份：`policyId`、`resourceSelector`、`subjectDimensions`、owner。
+- 运行方式：`OFF / OBSERVE / ENFORCE`。
+- 限流：`LOCAL / REDIS_SHARED`、平均速率、周期、burst、稳定 `quotaId`。
+- 熔断：窗口类型、大小、最小样本数、失败率、慢调用阈值、OPEN 时长、半开试探数。
+- 并发：`maxConcurrentCalls`，V1 等待队列为零。
+- 失败策略：`FAIL_CLOSED / LOCAL_FALLBACK / FAIL_OPEN`。
+- 降级配额：独立的每实例保底速率和 burst。
+- 容量预算：资源数量、subject 数量、溢出策略。
+- 发布信封：`schemaVersion`、`revision`、hash、签名、最低 SDK 能力、作用域。
+
+阈值为零不兼任“禁用”“全部拒绝”两种含义。启停和强制拒绝使用显式字段，普通阈值采用明确的正值约束。
+
+规则匹配采用多条 AND，每资源首期限额为 8 条。没有“后面的宽规则覆盖前面的安全规则”的隐含语义；冲突在发布前提示或拒绝。
+
+不支持任意 SpEL、Groovy、动态 Java 脚本。参数提取使用注册的白名单 Extractor；提取器不允许任意网络或数据库访问。
+
+### 4.3 接入体验
+
+提供三种接入方式：
+
+1. 编程式准入与完成 API，覆盖普通 Java 及非 Feign 客户端。
+2. 注解只声明资源名、策略引用和显式降级入口，不把整套规则写在代码中。
+3. MVC、WebFlux、Gateway、Feign 自动集成，普通端点不要求逐个写注解。
+
+启动时验证规则、fallback 签名、提取器及冲突。清楚说明 AOP 自调用、private/final 方法等限制，提供编程式替代。
+
+提供四个样例：MVC＋Feign、Gateway＋WebFlux、Redis 共享配额、K8s 灰度发布。易用性验收为：在依赖环境已就绪时，新开发者能在 30 分钟内完成接入、观察规则、发布一条保护策略并验证拒绝原因。
+
+### 4.4 错误协议
+
+内核返回结构化结果，不在每次正常拒绝时强制构造完整异常堆栈。
+
+- 额度不足：HTTP 429，可附合理的 `Retry-After`。
+- 熔断或并发容量不足：HTTP 503。
+- Redis 不可用且拒绝：HTTP 503，区分于确知额度不足。
+- 出站治理超时：按适配协议映射；Gateway 可映射为 504，不强制覆盖所有业务语义。
+
+scoc 桥接输出现有 `R` 格式。外部响应不泄露内部规则、Redis key 或堆栈；内部事件保留完整拒绝链路以便诊断。
+
+## 五、本地限流与热路径设计
+
+### 5.1 默认算法：GCRA
+
+采用 GCRA，以单个 `AtomicLong` 保存理论到达时间 TAT；使用相对单调时间，不假设 `System.nanoTime()` 为正值。
+
+设平均速率为 r、桶容量为 B、计时单位每秒为 U，取 `T = ceil(U / r)`。单位成本请求在时间 t 满足 `t >= TAT - (B - 1) × T` 才准入，CAS 更新为 `max(t, TAT) + T`。
+
+B 表示包含当前请求的总突发容量，不使用含糊的“额外 burst”。其语义是平均速率＋突发，不是“任何滑动窗口只能有 N 次”。
+
+实现要求：
+
+- 时间、速率、小数解析使用确定性规则和保守舍入。
+- 校验乘加溢出、极小速率、长时间空闲及计时器回绕。
+- CAS 重试不分配对象；高竞争下验证 CPU 占用，不能仅报告单线程数字。
+- 无逐请求时间戳列表，无定时补充 token 的每资源任务。
+- JVM 重启导致本地状态丢失，所以本地模式不承担持久配额账本职责。
+
+对现有安全敏感精确滑窗规则，V1 保留旧实现作为明确的迁移兼容路径；未经语义确认，不自动改成 GCRA。需要完整替代时再交付独立命名、独立压测的滑窗算法插件。
+
+### 5.2 快照和状态分离
+
+规则在后台执行“解析→校验→预编译→原子交换快照”。请求持有所属快照及状态句柄直到完成，不在执行中混合不同策略。
+
+算法运行状态独立于快照：热更新不能清空令牌债务、并发计数或熔断状态。参数更新通过代际协议和短重配置屏障处理，不能把两个独立原子变量的更新当作事务。
+
+速率变化保守转换未偿还债务；缩小 burst 不能删除已经形成的债务。窗口类型等结构性变化必须明确统计重建策略，不能顺带强制关闭已打开的熔断器。
+
+### 5.3 高基数防护
+
+静态资源和动态 subject 分别设预算。首轮验证配置采用每 SDK 1,000 静态资源、10,000 动态 subject，实际可配置。
+
+- key 使用无歧义编码，敏感值采用 HMAC/脱敏，不能只替换冒号造成碰撞。
+- 身份缺失进入有界匿名桶或拒绝，不能“取不到身份就放行”。
+- 活跃、有债务、OPEN 或有在途调用的状态不能被普通 LRU 丢弃后重新创建。
+- 只有语义安全的空闲状态可回收；满容进入共享 overflow 桶或拒绝。
+- 回收使用共享调度器、有界批次，防止清理本身造成长暂停。
+
+## 六、Redis 集群共享配额
+
+### 6.1 原子判定
+
+采用 Lua GCRA，常量级运行状态。脚本一次完成读取权威参数、时间处理、判断、扣额和 TTL 更新。
+
+- 使用 Redis `TIME`，不用业务 Pod 各自墙钟作共享配额依据。
+- 使用经过精度验证的微秒或分段表示；epoch 纳秒超出 Lua number 整数精度，禁止直接使用。
+- TTL 至少覆盖剩余债务，不提前过期重发 burst。
+- 脚本命令数有界，不在请求路径全量遍历 subject。
+- 同步客户端供 MVC，异步客户端供 Reactor；event loop 禁止阻塞。
+
+Redis 时间仍可能跳变：回拨按上次时间保守处理，明显前跳告警或触发指定故障策略。数学上界必须注明时钟假设。
+
+### 6.2 配额权威与键设计
+
+每个 quota 的配置 key 和主体状态 key 使用同一 Redis Cluster hash tag。稳定身份包含环境、配额域和 `quotaId`，不包含 release revision、Pod ID 或服务版本。
+
+配置保存权威参数与 epoch，脚本读取该配置；SDK 不能将自己缓存的旧阈值写回 Redis。控制面通过单调 epoch CAS 更新投影。
+
+这样可以避免：旧 Pod 使用高阈值、新 Pod 使用低阈值，共同操作一份计数却没有统一判定标准。
+
+代价必须公开：同 quota 的主体状态集中同 slot，热点 quota 受单分片容量限制，不会随 Redis 分片数线性提速。确需分片时必须显式拆配额域，并承认已经改变总量语义。
+
+Redis 也要设置 quota 级 subject 数量预算和分批回收索引，不能仅限制 SDK 内存而任由远端 key 无限增长。
+
+### 6.3 故障策略
+
+| 策略 | 行为 | 适用情况 |
+|---|---|---|
+| FAIL_CLOSED | 不可用或结果未知则拒绝 | 登录防刷等敏感资源、额度优先 |
+| LOCAL_FALLBACK | 使用独立每实例保底额度 | 普通业务、可用性优先但仍需保护 |
+| FAIL_OPEN | 放行并明确上报未受共享配额保护 | 经审批的特定资源 |
+
+普通业务建议 LOCAL_FALLBACK，敏感资源建议 FAIL_CLOSED；每条共享规则发布时必须明确选择。
+
+本地保底值必须独立配置，不能把全局 1,000 QPS 原样复制给每个 Pod。未配置合法保底值时拒绝发布该策略。
+
+降级期间不再保证全局额度；本地总量受 Pod 数、重启和流量分布影响。平台必须展示 DEGRADED 状态及降级流量，不能继续标称严格共享限流。
+
+### 6.4 超时和重复执行
+
+Redis 超时代表执行结果未知，默认不重试、不补偿退款。客户端自动重连、超时重放行为必须显式检查。
+
+`NOSCRIPT` 可在确定未执行时加载并重发；明确未执行的重定向可按协议处理。无法确认是否执行的故障不能重新扣额。
+
+Redis 错误恢复只包围准入存储调用，不能包围业务执行。一旦取得允许结果，业务错误直接进入结果分类，不进入 Redis 降级逻辑。
+
+### 6.5 一致性边界
+
+1. 正常单主、固定策略和状态完整时可验证准入约束。
+2. Redis 异步复制故障切换可能丢失已确认扣额，不能承诺金融级零超发。
+3. Redis 使用专用 ACL 和键空间，优先独立实例，配置 `noeviction`；OOM/容量满按故障策略处理。
+4. 多规则跨 slot 逐项执行，可能前面扣额、后面拒绝；接受保守少放，不承诺跨 slot 全有全无，不盲目退款。
+5. 多 Pod 共享 quota 的参数变更由权威配置统一生效，不能按 Pod 灰度出两套总额度。
+6. 灰度使用独立租户/资源域或影子流量。共享域保持同一 quota；不能为灰度加版本后缀多造一个桶。
+7. V1 将限流算法、subject 维度、共享范围和 quotaId 的变更视为迁移操作，不开放无缝热切换。需要受控停流、排空并等待旧债务消退后统一切换，界面明确提示维护窗口。
+
+如果将来要求故障切换仍绝对不超发，需要另行选择共识型配额服务及可用性取舍，不把这一目标含糊地归给 Redis Lua。
+
+## 七、熔断、并发隔离和生命周期
+
+### 7.1 熔断状态机
+
+每实例本地维护 `CLOSED → OPEN → HALF_OPEN → CLOSED/OPEN`。熔断状态不放到 Redis 做全局共享，避免一次局部故障放大全服务故障及增加请求 RTT。
+
+V1 支持 COUNT/TIME 窗口、minCalls、失败率、慢调用率、OPEN 时长、半开最大试探数和半开最长驻留时间。
+
+实现采用有界环形结构和短临界区维护一致决策统计，锁内不得执行网络、回调或业务逻辑。OPEN 快速拒绝路径可使用只读状态检查；半开取探针必须原子化。
+
+使用 epoch/permit 标识防止旧调用完成后污染新代际。取消或未开始的探针归还但不记成功；探针失败打开熔断器，达到完整成功条件才关闭。加入恢复 jitter，避免所有 Pod 同时探测下游。
+
+LongAdder 可用于观测计数，不用于非原子 reset 后的精确熔断判定。先验证正确性，再决定是否值得做分片统计等复杂优化。
+
+默认建议保护出站依赖，不自动对所有入站 Controller 启用熔断。
+
+### 7.2 结果分类
+
+- 技术异常、HTTP 5xx 可计失败。
+- HTTP 4xx、业务拒绝、本地限流和用户取消默认不计依赖失败。
+- `R.fail` 必须按业务域配置，不把所有业务失败统一当作依赖故障。
+- 原调用失败先记录；fallback 成功不覆盖该失败。
+- fallback 默认不递归进入同一资源；需保护时使用单独策略。
+- 非 Feign 出站调用使用编程式接口接入，不能宣称 Feign 适配已经覆盖所有 HTTP 客户端。
+
+迁移初始阈值参考当前配置：COUNT 10、minCalls 5、失败率 50%、OPEN 10 秒、半开试探 3。新服务模板可以另定，但不静默改变旧服务阈值。
+
+### 7.3 并发隔离与准入顺序
+
+采用非阻塞本地并发令牌，满额立即拒绝。V1 不建立每资源线程池和等待队列。
+
+准入顺序固定为：可信身份/资源解析→熔断检查与探针→并发令牌→速率规则→业务执行→结果分类与释放。
+
+后续准入失败，释放已取并发令牌和未使用探针；已消耗速率额度不退款。
+
+同步任务直到真实返回才释放并发。调用方超时、Future cancel 或线程 interrupt 不证明底层任务已经停止，也不撤销外部副作用。
+
+默认不自动重试。迁移时同时清点 Feign、Gateway、HTTP 客户端已有重试，避免多层重试放大流量或重复提交订单。
+
+### 7.4 Reactor、Servlet Async 与流式请求
+
+- Reactor 在订阅时准入，不在 Publisher 组装时扣额。
+- 每个订阅独立 lease，完成、错误、取消和迟到回调只能终结一次。
+- 使用 Reactor Context，不靠 ThreadLocal 跨调度器传递身份。
+- 取消发生在异步 Redis 回复前，不得在迟到的允许回复后继续执行业务。
+- Servlet async dispatch 不重复准入，通过异步生命周期完成清理。
+- 流式请求在订阅存续期间占用并发；首包、idle 和 overall timeout 分开。
+- SSE 不默认以整个会话时长判定慢调用。
+- 对无法保证物理取消的底层任务，不能仅凭逻辑取消就释放真实占用；适配器要明确能力边界。
+
+### 7.5 Feign 与安全链适配
+
+实现 Spring Cloud 公共 `CircuitBreakerFactory` 合约，必要时提供 Reactive Factory；不依赖 Resilience4j 实现，也不是只包装 `Feign.Client`。
+
+保留已有 `FallbackFactory` 行为，覆盖正常、异常、熔断拒绝、超时和 fallback 自身失败测试。当前 [RemoteUserFallbackFactory](file:///e:/scoc-service/cmp-scoc-api/cmp-scoc-api-system/src/main/java/com/tywl/cmp/scoc/api/system/RemoteUserFallbackFactory.java) 是直接验收对象。
+
+V1 同一服务只启用一个 provider，以服务为单位迁移；不引入复杂的同 JVM 多 provider 路由。拒绝“两个 Factory 都注册，靠偶然 Bean 顺序工作”。
+
+北向 JWT、南向 AK/SK 和 Kong 身份使用各自鉴权后的可信结果。不能相信用户提交的租户 Header，也不能把私有 IP 自动等同可信代理。Gateway GlobalFilter 与 Spring Security WebFilter 是两条不同链，不能直接比较 order 值推断鉴权先后。
+
+## 八、治理平台与数据模型
+
+### 8.1 页面与角色
+
+| 页面 | 必须具备的能力 |
+|---|---|
+| 工作台 | 应用健康、覆盖率、拒绝率、配置延迟、降级和告警 |
+| 应用与实例 | SDK 版本、能力、PodUID、bootId、在线状态、实际 revision |
+| 资源目录 | 自动发现、owner、保护状态、维度与基数预算 |
+| 策略管理 | 模板、双模式限流、熔断、并发、失败策略、冲突检查 |
+| 发布中心 | Diff、审批、灰度、目标集、ACK、部分失败、回滚 |
+| 运行观测 | 放行/拒绝、耗时、熔断、并发、Redis 故障状态 |
+| 事件与审计 | 变更证据、拒绝原因采样、审批轨迹、导出 |
+| 权限与集成 | 应用授权、机器身份、Nacos/Redis/监控/告警集成 |
+
+角色按真实工作拆分：研发负责接入和草稿；SRE/发布者负责审批、生产发布和处置；审计员只读查看。生产高风险变更实施作者/审批人分离。
+
+“模拟”分成两个功能：确定性的规则匹配/阈值校验，以及基于影子观测的影响估计。后者不是未来业务结果的确定预测。
+
+### 8.2 PostgreSQL 表
+
+使用独立 schema，例如 `resilio`，不直接写入 scoc 的业务数据表。
+
+| 表 | 核心字段/约束 |
+|---|---|
+| application | workspace、env、appKey、owner；作用域内 appKey 唯一 |
+| resource | applicationId、resourceKey、类型、维度、预算；应用内唯一 |
+| rule_draft | policyId、JSONB 内容、schemaVersion、contentHash、乐观锁版本 |
+| policy_release | 不可变 payload、BIGINT revision、hash、签名、审批和状态 |
+| release_target | 发布目标、实例代际、Redis 投影状态、超时/退役证据 |
+| instance | app、PodUID、bootId、SDK 能力、心跳、期望与实际 revision |
+| ack | release、实例代际、checksum、结果/原因；重复上报幂等 |
+| outbox | 聚合 ID、事件、幂等键、租约、重试次数、下次执行时间 |
+| audit | 操作人、作用域、动作、Diff/hash、理由、审批与请求关联 |
+| grant | 主体、角色、workspace/env/app 授权范围 |
+
+主键统一 UUID，revision 使用 BIGINT。发布流内 `(applicationId, env, revision)` 唯一；JSONB 保存结构化正文，常用查询字段单独建列。
+
+索引覆盖作用域、状态、心跳时间和待执行 Outbox。已发布内容不可原地修改；草稿采用乐观锁。
+
+控制面采用 MyBatis 持久化和 Flyway 增量迁移，数据库升级走独立 migration Job，不由全部 Pod 同时执行。审计、关键变更和 Outbox 在同一 PostgreSQL 事务写入。
+
+### 8.3 管理 API
+
+遵守当前项目 WAF 约束，查询 GET，写入 POST：
+
+- `GET /api/v1/applications`、`/resources`、`/instances`。
+- `POST /api/v1/rule-drafts/create`、`/{id}/update`、`/{id}/validate`、`/{id}/simulate`。
+- `POST /api/v1/releases/create`、`/{id}/approve`、`/{id}/publish`、`/{id}/advance`、`/{id}/rollback`。
+- `GET /api/v1/releases/{id}`、`/{id}/acks`、`/audits`、`/events`。
+- `POST /api/v1/rules/{id}/archive`。
+- SDK：`POST /sdk/v1/register`、`/heartbeat`、`/ack`。
+
+写命令携带 `Idempotency-Key`，并发敏感命令携带 `expectedRevision`。同键不同内容返回冲突，不重复发布。所有 API 做服务端作用域校验，不能只隐藏前端按钮。
+
+## 九、规则发布、灰度、回滚与离线运行
+
+### 9.1 单一发布链路
+
+```text
+DRAFT → VALIDATED → APPROVED → PUBLISHING
+                                     ├→ PARTIAL
+                                     ├→ APPLIED
+                                     └→ FAILED
+```
+
+1. 校验 schema、提取器、冲突、基数、SDK 能力和变更风险。
+2. PG 事务写 release、target、audit 和 outbox。
+3. 工作节点领取有租约任务；至少一次投递，幂等执行。
+4. Redis 共享参数通过单调 epoch CAS 投影。
+5. Nacos 使用 CAS 发布签名 JSON，内容含 revision 和 hash。
+6. SDK 验签、校验能力、预编译并原子切换。
+7. SDK 立即 ACK：revision＋checksum＋PodUID＋bootId＋结果。
+8. 平台分别展示 Redis 实际投影和 SDK 实际应用状态，达到目标条件才 APPLIED。
+
+Nacos 建议按环境 namespace 隔离，group 使用 `RESILIO`，DataId 使用 `resilio-${application}-policy.json`，与应用普通 YAML 分开；不通过 `@RefreshScope` 重建限流器。
+
+### 9.2 部分发布和旧任务防护
+
+PG、Nacos、Redis 没有跨存储事务。某一步成功而另一步失败时，不能只回退数据库状态就假装运行时已恢复。
+
+- 发布任务按应用发布流串行协调。
+- Nacos 内容 CAS＋revision 防止旧工作者覆盖新发布。
+- Redis epoch 单调检查防止旧参数覆盖新参数。
+- SDK 拒绝低版本、hash 不符、签名无效或不支持的快照。
+- PARTIAL 页面显示哪个投影成功、哪些实例拒绝、超时或未确认。
+- 补偿和回滚都创建更高 revision/epoch，承载旧策略内容，不把版本号倒退。
+
+### 9.3 灰度与实例变动
+
+本地规则可按稳定发布分组进行灰度；共享配额遵守完整 quota 域，不以 Pod 分组拆成两份额度。
+
+发布记录目标快照，新生 Pod 必须加载所属组期望版本才 Ready。失联不是应用成功，也不是自动退役：平台分别展示目标覆盖率、在线 ACK 率和未确认实例。
+
+超时默认暂停扩大发布，允许人工查看差异后继续或回滚。自动回滚只针对明确的发布安全失败，不能根据一条可能由主动保护导致的拒绝率上升盲目回滚。
+
+### 9.4 启动和离线规则
+
+建议心跳 15 秒并加 jitter，60 秒判离线；ACK 在应用后立即发送，不等待心跳。
+
+- 已运行 SDK 断开控制面/Nacos，继续运行 Last Good Snapshot。
+- 缓存内容带 scope、签名、revision、schemaVersion，不仅是本地裸 JSON。
+- K8s `emptyDir` 不跨 Pod 重建，提供签名 ConfigMap seed，路径约定 `/etc/resilio/bootstrap-policy.json`。
+- 关键资源首次启动没有合法规则或达不到部署规定的最低 revision 时不 Ready，不无声放行。
+- seed 签名正确不代表最新，必须校验最低 revision 和允许的有效期策略。
+- 本地 emergency 配置若存在，必须是显式、可审计、有有效期的部署动作，不能形成第二个日常规则管理入口。
+
+首轮发布性能目标：10 应用、100 实例、单应用快照不超过 1 MiB 时，健康环境 SDK 应用延迟 p95≤5 秒、p99≤15 秒；这是待验证目标，ACK 覆盖不足不能算发布完成。
+
+## 十、安全与可观测性
+
+### 10.1 身份和授权
+
+平台采用 OIDC Authorization Code＋PKCE，优先复用 scoc-auth-server；以标准 issuer、audience、claims 和授权范围对接，不硬编码 scoc 私有角色。
+
+M0 核对 OIDC discovery、PKCE、claims、注销和机器客户端能力，必要时作为接入前置改造，不假定已有登录服务就完全具备这些配置。
+
+- 平台权限范围是 workspace/env/app。
+- 业务请求的 tenantId 只是流量主体，和管理租户不是同一个概念。
+- 普通业务租户管理员不获得整个平台阈值写权。
+- SDK 机器身份采用 TLS＋应用级 client_credentials，只能注册、心跳和 ACK 自己的应用。
+- Nacos 读写账号分离；Redis 最小 ACL；密钥通过 K8s Secret 注入并支持轮换。
+- 发布签名使用 Java 17 支持的 Ed25519，信封含 keyId；SDK 只需信任公钥集合，签名私钥不进入业务 Pod。
+- 强制关闭保护/放行需要审批、理由、TTL 和审计；TTL 到期恢复由 SDK/权威配置执行，不能仅依赖控制面定时任务。
+
+IP/用户/手机号不进入无界标签或普通 INFO 日志。HMAC 主体键的密钥轮换必须有过渡方案，否则会造成全量新桶。
+
+### 10.2 指标与事件
+
+Micrometer 指标覆盖：准入、拒绝、原调用失败、fallback、慢调用、并发、熔断转换、Redis 延迟和不确定结果、降级、配置应用延迟、subject 容量和遥测丢弃。
+
+标签限于有界的 app/resource/rule/outcome/reason；不默认使用 user、IP、原始 tenant 或每个 release revision。meter 在启动/规则编译时受控登记，不能逐请求注册。
+
+拒绝事件采样、聚合、异步输出，有界队列满可丢遥测并计数；**审计不能随遥测丢弃**，必须与管理事务一起持久化。
+
+完整平台使用 Prometheus 提供时序查询，Alertmanager 提供告警分组、抑制和通知。控制面不自建时序数据库。
+
+### 10.3 管理端安全
+
+保持当前 Actuator 默认安全策略。为 metrics 使用独立内网 management port、无公网 Ingress 的 Service、NetworkPolicy 和只允许监控访问的安全链。
+
+不开放 `env`、heapdump、任意配置写入等端点；SDK 不为了管理台再开一个公开管理端口。
+
+## 十一、Kubernetes 部署与故障演练
+
+### 11.1 交付形态
+
+Helm 提供 `local` 和 `ha` values：
+
+- local：单副本控制面，支持连接现有依赖；可选安装演示依赖与观测组件。
+- ha：控制面 2～3 副本、Pod 反亲和、PDB、明确的滚动策略；PG/Nacos/Redis 使用独立高可用部署。
+- 前端静态资源可随控制面镜像交付；大型场景再独立 CDN/Nginx，不作为首期必需进程。
+- 提供应用样例 Deployment、Service、ConfigMap seed、Secret 引用、NetworkPolicy、ServiceMonitor/PodMonitor 可选模板。
+- 不安装 Operator、CRD，不要求 Service Mesh。
+
+### 11.2 运行约束
+
+- Downward API 注入 PodUID，进程启动生成 bootId。
+- 控制面 SIGTERM 停止领取新 Outbox，完成或释放租约。
+- 业务 Pod 先停止接新请求，再有界 drain；流式业务明确最大等待与取消策略。
+- liveness 检查进程，不把 Redis/Nacos 故障变成所有 Pod 重启。
+- readiness 检查初始化和必需策略；运行中的共享限流故障通常按资源故障策略处理，避免同时摘除全部实例。
+- HPA 参考 CPU、在途压力、发布队列等，不把被限流后的吞吐当作需求真相。
+- 控制面初始资源可从 request 500m/512Mi、limit 2CPU/2Gi 起步，必须压测调整，不代表容量承诺。
+- 构建 amd64/arm64 镜像，生成 SBOM、镜像签名和依赖许可证清单。
+
+### 11.3 必做演练
+
+1. 业务副本 3→10→3，验证 LOCAL 总量变化与 REDIS_SHARED 总量稳定性的区别。
+2. 滚动更新期间新 Pod 加载规则、实例代际变更、ACK 和退役。
+3. Nacos/控制面离线，已运行数据面继续保护。
+4. Redis 超时、主节点故障、Cluster 重定向、脚本缓存丢失和容量满。
+5. 配置乱序、并发发布、重复 Outbox、部分 ACK、SDK 拒绝不兼容 schema。
+6. 慢下游、持续 5xx、恢复与半开探测。
+7. 客户端取消、迟到 Redis 回复、同步任务不响应中断。
+8. 突发高基数主体、单热点 quota、长连接和 24 小时长稳。
+
+用户本地 K8s 是这些验证的执行环境，但本轮仅制定方案，不部署、不修改集群。
+
+## 十二、scoc-service 接入与迁移清单
+
+### 12.1 工程改动位置
+
+| 现有位置或拟新增位置 | 实施内容 |
+|---|---|
+| [根 pom.xml](file:///e:/scoc-service/pom.xml) | 导入 yakim-resilio BOM，建立兼容与依赖检查 |
+| [integration/pom.xml](file:///e:/scoc-service/cmp-scoc-integration/pom.xml) | 加入拟新增 `cmp-scoc-resilio-boot-starter` |
+| 拟新增桥接 starter | 适配可信身份、R 响应、已有客户端、宿主约定；MVC/Reactive 条件隔离 |
+| [gateway starter](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-gateway-boot-starter/) | 将限流 owner 切换为 yakim-resilio，保留路由、染色和灰度能力 |
+| [common-core](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-common-core/) | 处理 registry、DistributedRateLimit 注解兼容和自动配置 |
+| [resource-server](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-resource-server/) | 隔离旧 R4j provider 传递依赖，迁移异常处理，不破坏认证链 |
+| [公共配置](file:///e:/scoc-service/nacos-config/local/application-common.yaml) | 明确 provider、超时、yakim-resilio bootstrap 与安全 metrics 配置 |
+| [网关管理 Controller](file:///e:/scoc-service/cmp-scoc-system/src/main/java/com/tywl/cmp/scoc/system/adapter/web/apigateway/GatewayConfigController.java) | 被接管范围的旧限流写入口只读/跳转，服务端拒绝旧入口双写 |
+| [网关命令服务](file:///e:/scoc-service/cmp-scoc-system/src/main/java/com/tywl/cmp/scoc/system/app/service/impl/GatewayConfigCommandServiceImpl.java) | 不再直接发布已经移交给 yakim-resilio 的规则；其他网关配置不替换 |
+| [OpenAPI starter](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-openapi-boot-starter/) | QPS 逐项迁移；日量和 nonce 保留 |
+| [Agent 模块](file:///e:/scoc-service/cmp-scoc-agent/) | 评估对话用户/租户限流与流式并发，保留成本预算 |
+| [SMS starter](file:///e:/scoc-service/cmp-scoc-integration/cmp-scoc-sms-boot-starter/) | 保留手机号/IP 防刷和业务安全语义，未经确认不换滑窗语义 |
+| [前端](file:///e:/scoc-service/cmp-scoc-fe-ultimate/) | 提供治理入口；旧限流编辑页对已接管范围停止写入 |
+
+注意，现有 Servlet 异常处理器将旧分布式限流异常与 R4j 条件装配关联。去除 R4j 时必须迁移这类兼容处理，不能只删除 JAR 后让剩余旧注解拒绝变成 500。
+
+### 12.2 迁移顺序
+
+1. 建立资源清单、实际旧语义、业务 owner、配额 scope 和新旧对应关系。
+2. yakim-resilio 以 OBSERVE 运行，旧实现继续裁决；影子业务不重复执行。
+3. Redis 影子使用独立 key 和容量预算，禁止扣现网额度。
+4. 从 Gateway 低风险只读资源开始，逐服务切换 owner，不先全量替换登录/订单受理。
+5. Feign 按服务切换 provider，验证 FallbackFactory、超时及业务结果分类。
+6. 迁移 MVC/方法注解，再评估 OpenAPI/Agent/SMS 的通用部分。
+7. 完成回滚演练与观察期后，才逐模块去除旧依赖。
+
+一次请求可以受不同阶段的多道保护，但同一 quota 必须指定唯一执行位置，避免入口和后端重复扣同一业务额度。
+
+影子结果存在反事实限制：被旧保护拒绝的请求没有真实下游结果，不能把这部分请求当成功样本计算新熔断器效果。
+
+### 12.3 回滚
+
+- 保留旧配置快照和明确的 provider/owner 开关，但不允许新旧平台同时写。
+- 回滚规则通过新 revision 发布旧内容。
+- provider 回滚按服务执行，不能启动两套切面叠加裁决。
+- 写接口验证幂等、迟到成功、超时和客户端重试，yakim-resilio 不承诺撤销已经发生的副作用。
+- 移除 R4j 前检查全 reactor dependency tree、AutoConfiguration.imports、异常处理与现有 FallbackFactory 测试。
+- 路由、灰度染色、nonce、日预算、短信黑名单不在清理目标内。
+
+## 十三、测试与性能验收
+
+### 13.1 正确性优先
+
+| 测试层 | 内容 |
+|---|---|
+| 单元/模型 | JUnit、虚拟时钟；GCRA 边界、精度、溢出、规则匹配 |
+| 并发 | jcstress/Lincheck；CAS、半开探针、代际、重复释放、热更新 |
+| Spring 集成 | MVC/Reactive 独立类路径、条件装配、Feign Factory、fallback |
+| Reactive | StepVerifier、BlockHound；取消、迟到回复、双订阅、背压、SSE |
+| 中间件 | Testcontainers Redis/PG/Nacos；脚本、CAS、Outbox、重启恢复 |
+| 真实 K8s | Redis Cluster 故障、HPA、滚动、网络隔离和控制面离线 |
+| 长稳 | 24 小时检查堆、线程、连接、meter、subject 与拒绝事件增长 |
+| 安全 | 越权发布、ACK 冒充、签名篡改、身份伪造、跨租户与管理端暴露 |
+
+固定策略、状态不丢失、同一稳定时钟域内，GCRA 应满足保守上界 `A(Δ) ≤ B + floor(Δ/T)`。与外部物理时间比较时额外报告计时精度和时钟偏差；主从切换、状态丢失和本地保底场景单独量化，不套用稳态证明。
+
+### 13.2 待验证的工程目标
+
+| 指标 | 初始目标及条件 |
+|---|---|
+| core 体积 | JAR≤300 KiB，第三方运行时依赖为零 |
+| 限流原语 | 预分配稳态 0 B/op，单线程平均≤300 ns |
+| 组合准入/完成 | 无竞争平均≤2 μs；单独报告热点争用 |
+| SDK 状态堆 | 1k 资源＋10k subject 场景新增堆≤64 MiB |
+| HTTP 端到端 | 同负载同 CPU 下，低时延样例 p99 增量≤1 ms；实际业务 p99 增量≤5%，分别作为固定口径测试 |
+| Redis 限流 | 同 AZ、网络条件满足时，新增准入 p99≤2 ms |
+| 规则传播 | 100 实例健康环境 p95≤5 秒、p99≤15 秒 |
+| 对比改善 | 常用等价本地路径 CPU 或延迟改善20%，作为优化目标而非发布宣传既成事实 |
+
+上述均为候选验收目标，M0 固定硬件、JDK、工作负载和计算口径后才能测试。原语 0 B/op 不代表注解、HTTP、Redis 完整路径零分配。
+
+### 13.3 公平压测方法
+
+对照组：无保护、yakim-resilio、固定 GA 版本 Sentinel、当前 Resilience4j 2.2.0、项目原 Redis ZSET。
+
+- 相同 JDK、CPU、GC、指标开关、请求模型和保护语义。
+- GCRA 与精确滑窗不等价时分别报告，不用算法语义差异制造胜负。
+- JMH 多 fork/warmup，线程 1/8/32/64，单热点/多资源，GC profiler。
+- 限流正确性测试与极高速准入开销测试分开，不能让相同限额自然封顶的吞吐掩盖真实成本。
+- 用 JFR/async-profiler/JOL 分析分配、锁争用和堆结构。
+- k6 open model 验证 HTTP，报告 dropped iterations，避免 coordinated omission。
+- 分开统计允许请求延迟、拒绝延迟、允许吞吐和拒绝率；不能靠快速拒绝大量业务让整体 p99 看起来更好。
+- SDK 与完整治理平台的资源消耗分别报告。
+
+未达到性能目标时，交付真实报告和优化清单；不得删除正确性保护、改变算法语义或关闭竞品指标以获得漂亮数字。
+
+## 十四、实施阶段、工期与交付门槛
+
+建议团队：3 名后端分别主责内核/适配/平台，1 名前端，QA/SRE 部分投入并安排交叉评审。预计 12～16 周；个人实施明显更长，不能按两周业务功能估算。
+
+| 阶段 | 参考时间 | 交付物 | 退出门槛 |
+|---|---|---|---|
+| M0 基线与环境 | 第1周 | K8s/存储/Redis/Nacos/PG/OIDC/观测清单，旧规则和性能基线，协议 ADR | 关键环境已确认，规则有 owner，压测口径冻结 |
+| M1 内核及薄闭环 | 第1～3周 | 本地 GCRA、lease、熔断/并发骨架；最小规则页→发布→SDK→ACK→指标 | 并发不变量通过，三周内跑通完整链路的最小切片 |
+| M2 Spring 适配 | 第3～6周 | MVC/WebFlux/Gateway/Feign/注解、scoc 桥接和样例 | 业务至多执行一次，无 event loop 阻塞和 provider 冲突 |
+| M3 Redis 模式 | 第4～7周 | Lua、权威配置、epoch、故障策略、容量保护 | 稳态上界通过，未知结果不重扣，故障语义可重复 |
+| M4 完整治理平台 | 第2～10周并行 | 8类页面、RBAC、审批、Diff、灰度、ACK、回滚、审计、告警 | 完整治理闭环和越权测试通过，不把功能欠账后移 |
+| M5 K8s/性能/故障 | 第9～13周 | Helm local/ha、基准报告、混沌测试、24h长稳、Runbook | 生命周期和故障证据完整，性能结论真实可复现 |
+| M6 灰度及 GA | 第12～16周 | 影子报告、分服务迁移、回滚演练、依赖退出与发布包 | 完整平台、共享配额、K8s验收全部通过后发布1.0.0 |
+
+版本建议：0.1.x 验证内核与薄闭环，0.5.x 完成适配和共享配额，0.9.x 完整平台 Beta，1.0.0 才承诺稳定 API/规则协议。阶段版本不是把用户确认的 V1 范围缩减。
+
+最终交付应包含：BOM与SDK、控制面镜像、管理台、四类接入样例、Helm、数据库迁移、OpenAPI契约、规则JSON Schema、兼容矩阵、基准报告、故障报告、迁移/回滚手册及运维Runbook。
+
+### 实施检查表
+
+- [ ] 固定语义、环境、资源 owner 和压测基线。
+- [ ] 建立独立 yakim-resilio 仓库、BOM、模块依赖边界和兼容 CI。
+- [ ] 完成内核状态机、限流、并发、代际与模型测试。
+- [ ] 完成 Spring/Reactive/Feign 适配及恰好一次清理测试。
+- [ ] 完成 Redis 权威配额、故障策略和 Cluster 验证。
+- [ ] 完成平台、发布协议、权限、审计与离线启动机制。
+- [ ] 完成 Helm、观测、压测、故障演练和长稳。
+- [ ] 完成 scoc 影子、分服务切换、回滚与旧依赖退出。
+
+## 十五、不可妥协的设计红线
+
+1. 限流组件不能因为自身恢复逻辑重复执行业务。
+2. 本地配额不是集群配额；Redis 降级后不能继续承诺总量约束。
+3. 精确滑窗与 GCRA 不等价，安全敏感规则不得静默替换。
+4. Redis 超时不能通用重试扣额；主从切换不能承诺绝对零超发。
+5. 配置变更不能清空债务、并发或熔断状态。
+6. 逻辑超时和取消不等于底层任务已停止。
+7. fallback 成功不能掩盖原调用失败。
+8. 规则发布必须可验证实际应用，不能只凭 Nacos 写成功就显示全量生效。
+9. 回滚使用更高版本，不倒退 revision；旧任务不能覆盖新规则。
+10. 关键资源无合法配置不得静默放行；SDK 不信任外部伪造身份。
+11. 旧平台不能双写，业务日预算和 nonce 不能误删。
+12. 没有实测证据，不宣称“全面超过 Sentinel”。
+
+## 参考依据与当前状态
+
+- [Spring Cloud 官方兼容矩阵](https://github.com/spring-cloud/spring-cloud-release/wiki/Supported-Versions)
+- [Spring Cloud OpenFeign：CircuitBreaker、fallback 与重试说明](https://docs.spring.io/spring-cloud-openfeign/reference/spring-cloud-openfeign.html)
+- [Redis Cluster 一致性及 hash slot 约束](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+- [Sentinel 官方能力说明](https://sentinelguard.io/en-us/docs/introduction.html)
+- [scoc DDD/COLA 编程规范](file:///e:/scoc-service/docs/DDD-COLA架构编程规范.md)
+
+设计阶段已核对项目相关代码和配置，当时未实施 yakim-resilio、未执行性能测试、未部署 K8s、未修改业务代码。所有性能数值都是待验证目标；本方案用于设计确认和后续实施拆分。
+
+## 基础地基实施记录（0.1.0-SNAPSHOT）
+
+以下为首次落地时的历史记录；后续已按用户确认统一项目和模块名称，并衔接用户创建的 GitHub 仓库及已有 README/LICENSE。
+
+本批仅交付 M0/M1 的工程与本地准入基础，不代表任何完整里程碑验收通过。
+
+- 已建立独立 Git 工程、父 POM、BOM、core、testkit 和可选 control-plane 模块；未创建提交或远端仓库。
+- `mvn -B -ntp verify` 构建纯 Java SDK；`mvn -B -ntp -Pcontrol-plane verify` 包含控制面。BOM 不导入 Spring/JUnit 版本，core 的非测试依赖由 Enforcer 禁止。
+- `LocalGuard` 按固定资源预建复用，采用并发令牌→最多 8 条本地 GCRA 规则 AND→Lease；准入不执行业务，拒绝不构造异常，后续拒绝退并发但不退速率额度。
+- `Admission.Allowed.lease()` 仅在真实任务结束后调用 `complete(Outcome)`；同步调用可用 try-with-resources 兜底为 UNKNOWN，不能在异步任务尚未完成时关闭 Lease。
+- 策略目前仅支持启动期固定配置，禁止通过重建 Guard/Limiter 模拟热更新。尚无熔断、动态 subject、OFF/OBSERVE、签名快照、热更新代际或共享限流。
+- 控制面已建立包内 COLA 边界、Boot 3.5.16、MyBatis/Flyway/PostgreSQL 依赖及启动入口。尚无数据库表/迁移脚本、管理 API、OIDC/RBAC、Outbox 或 UI，不能作为可用治理平台部署。
+- 控制面运行需配置 `RESILIO_DB_URL`、`RESILIO_DB_USERNAME`、`RESILIO_DB_PASSWORD`；应用副本默认不执行 Flyway。独立管理端口默认仅绑定回环地址并暴露 health，liveness 不依赖数据库，readiness 检查数据库。
+- 本地 JDK 21 使用 `--release 17` 构建；15 项确定性/并发测试通过，完整 profile 打包成功。`jdeps` 输出仅 `java.base`，core 字节码 major version 为 61。已配置 Java 17/21 CI，尚未取得远端 CI 或本地 Java 17 运行证据。
+- 未执行 Spring Cloud 兼容测试、数据库联调、性能压测、jcstress、现网接入或 K8s 部署；未修改 scoc-service。
+
+下一批优先补齐熔断代际、规则与状态分离协议及测试，再打通最小发布→SDK→ACK 闭环；后续适配器按方案逐模块新增，避免把空模块误认为已实现能力。
