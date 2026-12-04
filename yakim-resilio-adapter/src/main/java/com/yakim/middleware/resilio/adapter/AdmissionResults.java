@@ -1,13 +1,10 @@
-package com.yakim.middleware.resilio.spring;
+package com.yakim.middleware.resilio.adapter;
 
 import com.yakim.middleware.resilio.core.Outcome;
 
-/**
- * 入站结果分类：4xx 属客户端/业务拒绝，不记为依赖失败；5xx 与异常计失败。
- */
+/** 入站结果分类：4xx 属客户端/业务拒绝，不记为依赖失败；5xx 与异常计失败。 */
 public final class AdmissionResults {
-    private AdmissionResults() {
-    }
+    private AdmissionResults() { }
 
     public static Outcome classify(int httpStatus, Throwable failure) {
         if (failure != null) return Outcome.FAILURE;

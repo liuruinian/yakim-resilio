@@ -1,5 +1,8 @@
 package com.yakim.middleware.resilio.spring;
 
+import com.yakim.middleware.resilio.adapter.AdmissionResults;
+import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
+import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Lease;
 import jakarta.servlet.http.HttpServletRequest;
@@ -50,14 +53,14 @@ public final class GovernedInterceptor implements AsyncHandlerInterceptor {
         if (resolution.expectedPolicyId() != null) {
             Optional<String> actual = source.policyId(resolution.resourceKey());
             if (actual.isPresent() && !actual.get().equals(resolution.expectedPolicyId())) {
-                throw new GovernedRejectionException(GovernedRejectionException.Code.POLICY_MISMATCH, 0);
+                throw new GovernedRejectionException(RejectionCode.POLICY_MISMATCH, 0);
             }
         }
 
         Optional<Admission> admission = source.acquire(resolution.resourceKey());
         if (admission.isEmpty()) {
             if (failOnMissingPolicy) {
-                throw new GovernedRejectionException(GovernedRejectionException.Code.NO_POLICY, 0);
+                throw new GovernedRejectionException(RejectionCode.NO_POLICY, 0);
             }
             return true;
         }

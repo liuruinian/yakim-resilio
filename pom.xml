@@ -51,12 +51,37 @@
             </dependency>
             <dependency>
                 <groupId>com.yakim.middleware.resilio</groupId>
+                <artifactId>yakim-resilio-adapter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.yakim.middleware.resilio</groupId>
                 <artifactId>yakim-resilio-spring</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.yakim.middleware.resilio</groupId>
                 <artifactId>yakim-resilio-spring-boot-starter</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.yakim.middleware.resilio</groupId>
+                <artifactId>yakim-resilio-webflux</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.yakim.middleware.resilio</groupId>
+                <artifactId>yakim-resilio-spring-cloud-gateway</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.yakim.middleware.resilio</groupId>
+                <artifactId>yakim-resilio-spring-cloud-circuitbreaker</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.yakim.middleware.resilio</groupId>
+                <artifactId>yakim-resilio-redis</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -137,8 +162,13 @@
             <modules>
                 <module>yakim-resilio-rule-protocol</module>
                 <module>yakim-resilio-rule-nacos</module>
+                <module>yakim-resilio-adapter</module>
                 <module>yakim-resilio-spring</module>
                 <module>yakim-resilio-spring-boot-starter</module>
+                <module>yakim-resilio-webflux</module>
+                <module>yakim-resilio-spring-cloud-gateway</module>
+                <module>yakim-resilio-spring-cloud-circuitbreaker</module>
+                <module>yakim-resilio-redis</module>
                 <module>yakim-resilio-control-plane</module>
                 <module>yakim-resilio-example-local</module>
             </modules>

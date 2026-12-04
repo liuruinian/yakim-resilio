@@ -1,1 +1,5 @@
+com.yakim.middleware.resilio.spring.boot.ResilioPolicySourceAutoConfiguration
 com.yakim.middleware.resilio.spring.boot.ResilioSpringAutoConfiguration
+com.yakim.middleware.resilio.spring.boot.ResilioReactiveAutoConfiguration
+com.yakim.middleware.resilio.spring.boot.ResilioGatewayAutoConfiguration
+com.yakim.middleware.resilio.spring.boot.ResilioCircuitBreakerAutoConfiguration

@@ -33,6 +33,8 @@ public class ResilioSpringProperties {
      */
     private boolean failOnMissingPolicy = true;
     private Mvc mvc = new Mvc();
+    private Reactive reactive = new Reactive();
+    private Gateway gateway = new Gateway();
     private Map<String, Policy> policies = new LinkedHashMap<>();
 
     /**
@@ -76,6 +78,22 @@ public class ResilioSpringProperties {
         this.mvc = mvc;
     }
 
+    public Reactive getReactive() {
+        return reactive;
+    }
+
+    public void setReactive(Reactive reactive) {
+        this.reactive = reactive;
+    }
+
+    public Gateway getGateway() {
+        return gateway;
+    }
+
+    public void setGateway(Gateway gateway) {
+        this.gateway = gateway;
+    }
+
     public Map<String, Policy> getPolicies() {
         return policies;
     }
@@ -100,6 +118,36 @@ public class ResilioSpringProperties {
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
         }
+
+        public Map<String, String> getRouteResources() {
+            return routeResources;
+        }
+
+        public void setRouteResources(Map<String, String> routeResources) {
+            this.routeResources = routeResources;
+        }
+    }
+
+    public static class Reactive {
+        /**
+         * 路由模板到资源键的映射（WebFlux）。WebFilter 阶段无法获取处理器注解，只能按模板匹配。
+         */
+        private Map<String, String> routeResources = new LinkedHashMap<>();
+
+        public Map<String, String> getRouteResources() {
+            return routeResources;
+        }
+
+        public void setRouteResources(Map<String, String> routeResources) {
+            this.routeResources = routeResources;
+        }
+    }
+
+    public static class Gateway {
+        /**
+         * routeId 到资源键的映射；未列入的路由不受治理，避免网关默认拒绝全部流量。
+         */
+        private Map<String, String> routeResources = new LinkedHashMap<>();
 
         public Map<String, String> getRouteResources() {
             return routeResources;

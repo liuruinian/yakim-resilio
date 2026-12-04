@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.yakim.middleware.resilio.core.NanoClock;
 import com.yakim.middleware.resilio.rule.nacos.SignedPolicyRuntime;
 import com.yakim.middleware.resilio.rule.protocol.RuleDocument;
-import com.yakim.middleware.resilio.spring.GovernancePolicySource;
+import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.spring.GovernedInterceptor;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -14,14 +14,19 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
+import org.springframework.cloud.client.circuitbreaker.ReactiveCircuitBreakerFactory;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import com.yakim.middleware.resilio.spring.cloud.circuitbreaker.CircuitBreakerProviderGuard;
+import com.yakim.middleware.resilio.spring.cloud.circuitbreaker.ResilioCircuitBreakerFactory;
 
 class ResilioSpringAutoConfigurationTest {
     @TempDir
     Path temp;
 
     private final WebApplicationContextRunner web = new WebApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(ResilioSpringAutoConfiguration.class));
+            .withConfiguration(AutoConfigurations.of(ResilioPolicySourceAutoConfiguration.class,
+                    ResilioSpringAutoConfiguration.class));
 
     @Test
     void disabledByDefaultRegistersNothing() {
@@ -101,13 +106,42 @@ class ResilioSpringAutoConfigurationTest {
     }
 
     @Test
+    void circuitBreakerAutoConfigIsOptIn() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ResilioCircuitBreakerAutoConfiguration.class))
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(CircuitBreakerFactory.class);
+                    assertThat(context).doesNotHaveBean(ReactiveCircuitBreakerFactory.class);
+                });
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ResilioCircuitBreakerAutoConfiguration.class))
+                .withPropertyValues("resilio.spring.circuitbreaker.enabled=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(CircuitBreakerFactory.class);
+                    assertThat(context).hasSingleBean(ReactiveCircuitBreakerFactory.class);
+                    assertThat(context).hasSingleBean(CircuitBreakerProviderGuard.class);
+                });
+    }
+
+    @Test
+    void concurrentProviderMakesStartupFailInsteadOfPickingOneByBeanOrder() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ResilioCircuitBreakerAutoConfiguration.class))
+                .withPropertyValues("resilio.spring.circuitbreaker.enabled=true")
+                .withBean("resilience4jCircuitBreakerFactory", CircuitBreakerFactory.class,
+                        ResilioCircuitBreakerFactory::new)
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
     void onlyServletApplicationsAreConfigured() {
         new ApplicationContextRunner()
-                .withConfiguration(AutoConfigurations.of(ResilioSpringAutoConfiguration.class))
+                .withConfiguration(AutoConfigurations.of(ResilioPolicySourceAutoConfiguration.class,
+                        ResilioSpringAutoConfiguration.class))
                 .withPropertyValues("resilio.spring.enabled=true",
                         "resilio.spring.policies.[demo.request].max-concurrent-calls=2")
                 .run(context -> assertThat(context).doesNotHaveBean(GovernedInterceptor.class));
-        // WebFlux 不在本切片范围：显式声明只在 SERVLET 应用生效，避免对响应式栈产生隐式影响。
+        // WebFlux 与 Gateway 走各自的自动装配，这里确认 Servlet 装配只在 SERVLET 应用生效。
         var condition = ResilioSpringAutoConfiguration.class.getAnnotation(ConditionalOnWebApplication.class);
         assertThat(condition).isNotNull();
         assertThat(condition.type()).isEqualTo(ConditionalOnWebApplication.Type.SERVLET);

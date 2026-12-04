@@ -23,6 +23,59 @@ LABELS = {"app.kubernetes.io/part-of": "yakim-resilio", "resilio.yakim.io/enviro
 REPORT = ROOT / "target" / "local-integration-report"
 IMAGES = ("postgres:16-alpine", "nacos/nacos-server:v3.2.4.PG", "cnne/bellsoft/liberica-openjdk:17")
 NODES = ("desktop-control-plane", "desktop-worker", "desktop-worker2")
+# 共享配额验收用的一次性 Redis：关闭持久化，避免上一轮的 TAT 债务污染下一轮判定。
+REDIS_MANIFEST = f"""
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: {NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          imagePullPolicy: IfNotPresent
+          args: ["--save", "", "--appendonly", "no"]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          resources:
+            requests: {{cpu: 50m, memory: 64Mi}}
+            limits: {{cpu: 500m, memory: 256Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+"""
 
 
 def run(args, data=None, timeout=120):
@@ -279,6 +332,34 @@ def middleware_gate():
     print("真实 PG TCP、Nacos 鉴权/只读/CAS/gRPC 订阅以及双方重启持久化闸门全部通过。")
 
 
+def redis_gate():
+    """真实 Redis 上的共享配额闸门：Lua GCRA、epoch CAS、故障策略、并发原子性。"""
+    preflight()
+    kube("apply", "-f", "-", data=REDIS_MANIFEST.encode())
+    # 本地镜像仓库镜像不可用（拉取返回 500），改用与其它中间件一致的方式：
+    # 直接从本机 Docker 镜像库导入各节点 containerd，不依赖外网。
+    load_images(("redis:7.4-alpine",), "images-redis")
+    kube("rollout", "restart", "deployment/redis")
+    kube("rollout", "status", "deployment/redis", "--timeout=180s", timeout=200)
+    with forwarding("redis", ["16379:6379"]):
+        environment = os.environ.copy()
+        # 缺少该变量时测试会直接失败，不会静默跳过。
+        environment["RESILIO_TEST_REDIS_URI"] = "redis://127.0.0.1:16379"
+        mvn = shutil.which("mvn.cmd") or shutil.which("mvn")
+        if not mvn:
+            raise RuntimeError("Maven 不可用")
+        result = subprocess.run([mvn, "-B", "-ntp", "-Pcontrol-plane,local-integration",
+                                 "-pl", "yakim-resilio-redis", "-am", "verify"],
+                                cwd=ROOT, env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=900)
+        if result.returncode:
+            raise RuntimeError("Redis 共享配额验收失败，检查 yakim-resilio-redis/target/failsafe-reports")
+    report("redis-gate", {"luaGcra": "passed", "epochCas": "passed", "failurePolicies": "passed",
+                          "concurrencyAtomicity": "passed", "reactivePath": "passed",
+                          "redisVersion": "7.4"})
+    print("真实 Redis 上的 Lua GCRA、epoch CAS、三种故障策略与并发原子性闸门全部通过。")
+
+
 def put_resource(kind, name, content):
     existing = kube("get", kind.lower(), name, "--ignore-not-found", "-o", "json")
     metadata = {"name": name, "namespace": NAMESPACE, "labels": LABELS}
@@ -377,12 +458,14 @@ def deploy():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "deploy", "verify"))
+    parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
+                                          "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
         subprocess.run([sys.executable, str(ROOT / "scripts/verify-local-integration.py")], check=True)
     else:
-        {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate, "deploy": deploy}[args.action]()
+        {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
+         "redis-gate": redis_gate, "deploy": deploy}[args.action]()
 
 
 if __name__ == "__main__":

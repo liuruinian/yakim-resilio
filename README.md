@@ -16,9 +16,14 @@
 | `yakim-resilio-control-plane`       | Spring Boot 3.5.16 控制面：发布事务、Outbox、治理 API、迁移入口       |
 | `yakim-resilio-spring`              | `@Governed` 注解、MVC 拦截器、拒绝映射；不含 Boot                  |
 | `yakim-resilio-spring-boot-starter` | 条件装配、配置元数据、`signed-snapshot` 策略来源                    |
+| `yakim-resilio-adapter`            | 策略来源、拒绝码与结果分类；无 Web 依赖                              |
+| `yakim-resilio-webflux`            | WebFlux 适配：订阅时准入、每订阅独立 Lease、取消/错误只终结一次           |
+| `yakim-resilio-spring-cloud-gateway` | Gateway 适配：以 routeId 为稳定资源键，路由前非阻塞准入             |
+| `yakim-resilio-spring-cloud-circuitbreaker` | Spring Cloud CircuitBreaker 合约（阻塞/响应式）+ 单一 provider 守卫 |
+| `yakim-resilio-redis`               | 共享配额判定引擎：Lua GCRA、权威配置 epoch CAS、三种故障策略 |
 | `yakim-resilio-example-local`       | 编程式接入样例（非 Spring 适配器），仅在本地联调使用                       |
 
-`rule-protocol`、`rule-nacos`、`spring`、`spring-boot-starter`、`control-plane`、`example-local` 仅在 `control-plane` profile
+`rule-protocol`、`rule-nacos`、`adapter`、`spring`、`spring-boot-starter`、`webflux`、`spring-cloud-gateway`、`spring-cloud-circuitbreaker`、`redis`、`control-plane`、`example-local` 仅在 `control-plane` profile
 中参与构建；默认 SDK 构建仍只有 BOM、core、testkit。
 
 父工程坐标为 `com.yakim.middleware.resilio:yakim-resilio-parent`。Java 包名保留 `com.yakim.middleware.resilio`
@@ -36,10 +41,10 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 119 项测试（SDK 70、协议 8、SDK 运行时 9、Spring 适配 24、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
-至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2 信封兼容、last-good 恢复、ACK 身份与目标校验，以及 MVC
-准入生命周期（业务至多一次、4xx 不计失败、异步再分派不重复取额、显式声明缺策略时拒绝）。本地 Java 17.0.16、21.0.10
-均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
+现有 194 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 17、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 9、共享配额 28、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
+信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
+Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
 
 可选覆盖率检查（不增加 core 运行依赖）：
 
@@ -80,7 +85,7 @@ mvn -B -ntp org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent verify org.jacoc
 - 速率债务采用 `D' = max(D, ceil(D × 新interval / 旧interval))`，不按新 burst
   截断。反复升降速率可能累计保守债务，超出安全范围返回 `DEBT_OVERFLOW`，不静默清零。
 
-动态 subject、OFF/OBSERVE、Redis 共享配额、Spring/Reactive/Feign 适配、管理台、正式身份与审批，以及正式 Helm/HA
+动态 subject、OFF/OBSERVE、共享配额的入站接线、管理台、正式身份与审批，以及正式 Helm/HA
 仍待实现。资源级屏障的争用成本及其他性能指标尚未实测。
 
 ## 本地真实发布闭环（local-integration）
@@ -109,7 +114,7 @@ python scripts/local-integration.py verify           # 真实发布与故障验�
 
 ## Spring MVC 接入（本批切片）
 
-只支持 Servlet MVC；WebFlux、Gateway、Feign 不在本切片范围。默认不装配，必须显式开启。
+只支持 Servlet MVC；WebFlux 与 Gateway 见下文各自的配置方式。默认不装配，必须显式开启。
 
 ```yaml
 resilio:
@@ -152,7 +157,101 @@ public String demo(@PathVariable long id) { ... }
 - 显式声明治理但无有效策略时默认拒绝（`fail-on-missing-policy=false` 可改为放行并放弃保护）。
 - `properties` 策略源仅用于本地/应急；生产日常规则应使用 `signed-snapshot`，避免出现第二个规则管理入口。
 
-未做：跨请求重试、SSE/流式请求的独立超时、WebFlux/Reactive 与 Feign 适配。complete 依赖 `afterCompletion`，容器未分派完成时无额外保底释放。
+未做：跨请求重试、SSE/流式请求的独立超时、Feign 适配。complete 依赖 `afterCompletion`，容器未分派完成时无额外保底释放。
+
+## WebFlux 与 Gateway 接入
+
+两者与 MVC 共用同一个策略来源（`resilio.spring.policy-source`）与 `fail-on-missing-policy`，但资源键来源不同：
+WebFilter 阶段无法获取处理器注解，只能按路由模板匹配；Gateway 使用路由表里的 routeId。
+
+```yaml
+resilio:
+  spring:
+    enabled: true
+    policy-source: signed-snapshot
+    fail-on-missing-policy: true
+    reactive:                      # WebFlux
+      route-resources:
+        "[/api/demo/{id}]": demo.request
+    gateway:                       # Spring Cloud Gateway
+      route-resources:
+        orders-route: gateway.orders
+```
+
+行为边界：
+
+- **订阅时准入**：`Mono.defer` 保证每次订阅单独取额，组装阶段不占用；同一 Publisher 订阅两次得到两个独立 Lease。
+- **只终结一次**：`doFinally` 按信号分类——`ON_ERROR` → FAILURE，`CANCEL` → CANCELLED（不计依赖失败），正常完成按状态码分类。Lease 自身幂等，重复回调不会二次释放。
+- **无阻塞**：准入只做内存 CAS 与短临界区，不发起任何阻塞调用，可直接运行在 event loop 上。
+- **Gateway 只治理显式配置的路由**：未列入 `gateway.route-resources` 的路由原样放行，避免把网关全部流量默认拒绝。
+- **拒绝响应**：与 MVC 一致（429/503 + 稳定原因码），且不会调用后续过滤器链，业务不会被触发。
+- WebFlux 未做身份维度（不使用 ThreadLocal）；需要 `@Governed` 请用 MVC 适配器。
+
+## 出站熔断与 Feign
+
+通过实现 Spring Cloud 公共 `CircuitBreakerFactory` 合约接入，因此同样适用于 Feign
+（`feign.circuitbreaker.enabled=true` 时由 Spring Cloud OpenFeign 从容器取该 Bean）。
+
+```yaml
+resilio:
+  spring:
+    circuitbreaker:
+      enabled: true        # 默认关闭；开启后注册阻塞与响应式两个工厂
+```
+
+```java
+resilioCircuitBreakerFactory.configure(b -> b
+        .setSlidingWindowSize(20)
+        .setMinimumNumberOfCalls(10)
+        .setFailureRateThreshold(50f)          // 百分比
+        .setWaitDurationInOpenState(Duration.ofSeconds(10))
+        .setPermittedNumberOfCallsInHalfOpenState(3), "orderClient#query");
+```
+
+行为边界：
+
+- **fallback 不掩盖失败**：先记录失败再调用 fallback，两次 fallback 成功也会正常打开熔断（方案红线 7）。
+- **单一 provider**：启用时会注册一个启动期守卫，容器内出现两个 `CircuitBreakerFactory`（例如同时引入 Resilience4j）直接启动失败，不靠 Bean 顺序选一个。
+- **配置在首次使用时固化**：与内核“状态不随重配置重置”一致；之后的 `configure` 只影响尚未创建的 id。
+- **响应式语义**：`Mono`/`Flux` 每订阅独立取额，`CANCEL` 只记 CANCELLED 不计失败。
+- **比例单位**：对外是百分比（0~100]，转换到内核基点时夹到 1~10000，0 不会被当作“禁用”。
+- 未做：按响应码/业务码自动判定失败（由调用方决定是否计入）、`maxWaitDurationInHalfOpenState=0`（内核要求正值）、与签名快照统一的出站阈值（当前走 Spring Cloud 标准配置）。
+
+## 共享配额（Redis）
+
+跨 Pod 的总量控制。单次 `EVAL` 内完成「读权威配置 → 取 Redis 时间 → GCRA 判定 → 写债务」，不存在读后写竞态。
+
+```java
+var keys = new SharedQuotaKeys(subjectSecret);            // HMAC-SHA256，至少 32 字节
+var evaluator = new SharedQuotaEvaluator(keys, new RedisSharedQuotaStore(stringRedisTemplate));
+var guard = new SharedQuotaGuard(evaluator, new SharedQuotaFailureHandler(
+        keys, QuotaFailurePolicy.LOCAL_FALLBACK, ref -> fallbackRate));
+
+// 控制面投影（expectedEpoch=-1 表示键不存在）
+guard.publish(ref, new SharedQuotaConfig(7, 5, 1_000_000, 3, "gcra"), -1);
+QuotaDecision decision = guard.decide(ref, subject);       // Allowed / Limited / Degraded / Rejected
+```
+
+行为边界：
+
+- **同 slot**：配置键与全部主体状态键共用 `{resilio:q:<hash>}`，Cluster 下不会跨 slot。
+- **一律用 Redis 服务端时间**：多 Pod 墙钟偏差不会破坏共享语义；等待值也来自服务端。
+- **时间单位是微秒**：Lua 只有双精度，纳秒级 epoch 会丢精度；同时校验 `(burst-1)*step <= 2^52`，超限直接拒绝发布。
+- **epoch 单调**：`publish` 只接受严格更大的 epoch；重放返回 `STALE`，并发写返回 `CONFLICT`，都不能盲目重试同一次写入。
+- **状态跨配置变更保留**：改参数沿用已有 TAT，收紧配置立即生效，不会因换配置重新发满突发。
+- **算法标签必须匹配**：状态里记录写入它的算法标签，不一致返回 `ALGORITHM_MIGRATION_REQUIRED`（走故障策略），禁止两种算法混算同一份状态。
+- **三种故障策略显式声明**：`FAIL_CLOSED` / `LOCAL_FALLBACK` / `FAIL_OPEN`，没有默认值；`LOCAL_FALLBACK` 必须给出独立的每实例速率，沿用全局速率等于每实例放大总量。
+- **只用 EVAL 不用 EVALSHA**：脚本全文每次下发，换来「确定只执行一次」；改缓存必须连同 `NOSCRIPT` 重发一起改。
+- **当前未接入入站适配器**：`GovernancePolicySource` 没有 subject 维度，本批交付的是判定引擎与真实 Redis 验收，MVC/WebFlux/Gateway 的 subject 注入属后续工作。
+- **不承诺零超发**：主从切换或故障转移会丢失已确认的扣减，Redis 侧不是强一致的账本。
+
+真实 Redis 验收（K8s 内一次性部署 + 端口转发）：
+
+```bash
+python scripts/local-integration.py redis-gate
+```
+
+该项 11 条用例覆盖突发与等待、20 并发不超额、主体隔离与 TTL、一个步长后恢复、epoch 单调/并发冲突、收紧配置不白送突发、算法标签迁移、缺失配置与 Redis 不可达的策略行为、响应式与阻塞语义一致。缺少 `RESILIO_TEST_REDIS_URI` 时测试直接失败，不会静默跳过。
 
 详细路线见 [实施方案](yakim-resilio_自研治理框架实施方案.md)。方案中的宿主项目与本地文件链接属于设计依据，并非本仓库的运行依赖。
 

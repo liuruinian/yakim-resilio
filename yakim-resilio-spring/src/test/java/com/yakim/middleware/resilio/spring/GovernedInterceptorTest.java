@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.CircuitPolicy;
 import com.yakim.middleware.resilio.core.Lease;

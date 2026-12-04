@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-parent</artifactId><version>0.1.0-SNAPSHOT</version></parent>
+  <artifactId>yakim-resilio-webflux</artifactId>
+  <description>Spring WebFlux 适配：订阅时准入、每订阅独立 Lease、取消与错误只终结一次；不引入 Boot</description>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>${spring-boot.version}</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-core</artifactId></dependency>
+    <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-adapter</artifactId></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-webflux</artifactId><version>${spring-framework.version}</version></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-test</artifactId><version>${spring-framework.version}</version><scope>test</scope></dependency>
+    <!-- MockServerWebExchange 需要 spring-context；WebFlux 运行时由宿主框架提供。 -->
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>${spring-framework.version}</version><scope>test</scope></dependency>
+    <dependency><groupId>io.projectreactor</groupId><artifactId>reactor-test</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+  </dependencies>
+</project>

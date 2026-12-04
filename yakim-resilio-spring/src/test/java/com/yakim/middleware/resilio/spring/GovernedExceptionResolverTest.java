@@ -3,6 +3,8 @@ package com.yakim.middleware.resilio.spring;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import com.yakim.middleware.resilio.adapter.AdmissionResults;
+import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Outcome;
 import org.junit.jupiter.api.Test;
@@ -16,7 +18,7 @@ class GovernedExceptionResolverTest {
     void rateRejectionWritesBoundedJsonWithRetryAfter() throws Exception {
         var response = new MockHttpServletResponse();
         resolver.resolveException(new MockHttpServletRequest(), response, null,
-                new GovernedRejectionException(GovernedRejectionException.Code.RATE_LIMITED, 1_500_000_000L));
+                new GovernedRejectionException(RejectionCode.RATE_LIMITED, 1_500_000_000L));
         assertEquals(429, response.getStatus());
         assertEquals("2", response.getHeader("Retry-After"));
         assertEquals("application/json;charset=UTF-8", response.getContentType());
@@ -27,7 +29,7 @@ class GovernedExceptionResolverTest {
     void capacityRejectionUses503WithoutRetryAfterWhenNoAdvice() throws Exception {
         var response = new MockHttpServletResponse();
         resolver.resolveException(new MockHttpServletRequest(), response, null,
-                new GovernedRejectionException(GovernedRejectionException.Code.NO_POLICY, 0));
+                new GovernedRejectionException(RejectionCode.NO_POLICY, 0));
         assertEquals(503, response.getStatus());
         assertNull(response.getHeader("Retry-After"));
         assertEquals("{\"error\":\"NO_POLICY\"}", response.getContentAsString());
@@ -42,7 +44,7 @@ class GovernedExceptionResolverTest {
     @Test
     void rejectionCarriesNoStackAndMapsCoreReasons() {
         var rejection = GovernedRejectionException.of(new Admission.Rejected(Admission.Reason.CIRCUIT_OPEN, "policy", 3));
-        assertEquals(GovernedRejectionException.Code.CIRCUIT_OPEN, rejection.code());
+        assertEquals(RejectionCode.CIRCUIT_OPEN, rejection.code());
         assertEquals(3, rejection.retryAfterNanos());
         assertEquals(0, rejection.getStackTrace().length);
         assertEquals("CIRCUIT_OPEN", rejection.getMessage());

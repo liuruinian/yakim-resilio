@@ -1,0 +1,258 @@
+package com.yakim.middleware.resilio.redis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.yakim.middleware.resilio.redis.SharedQuotaEvaluator.PublishOutcome;
+import java.nio.charset.StandardCharsets;
+import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/**
+ * 真实 Redis 验收：不使用内存替身。缺少 {@code RESILIO_TEST_REDIS_URI} 时直接失败，
+ * 不允许静默跳过——跳过会让「已用真实 Redis 验证」变成空话。
+ */
+class SharedQuotaRedisIT {
+    private static final byte[] SECRET = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+    private static final SharedQuotaKeys KEYS = new SharedQuotaKeys(SECRET);
+
+    private static LettuceConnectionFactory factory;
+    private static StringRedisTemplate template;
+    private static ReactiveStringRedisTemplate reactiveTemplate;
+
+    @BeforeAll
+    static void connect() {
+        String uri = System.getenv("RESILIO_TEST_REDIS_URI");
+        if (uri == null || uri.isBlank()) {
+            throw new IllegalStateException(
+                    "缺少 RESILIO_TEST_REDIS_URI：本测试必须连真实 Redis，不允许用替身或跳过");
+        }
+        factory = fromUri(uri);
+        factory.afterPropertiesSet();
+        factory.start();
+        template = new StringRedisTemplate(factory);
+        reactiveTemplate = new ReactiveStringRedisTemplate(factory);
+        assertEquals("PONG", template.execute((org.springframework.data.redis.core.RedisCallback<String>) c ->
+                c.ping()), "Redis 未就绪");
+    }
+
+    @AfterAll
+    static void disconnect() {
+        if (factory != null) factory.destroy();
+    }
+
+    @Test
+    void burstIsSharedThenThrottledWithServerSideWait() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        assertEquals(PublishOutcome.APPLIED, guard.publish(ref, config(1, 5, 1_000_000, 3), -1));
+
+        for (int i = 1; i <= 3; i++) {
+            assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"), "第 " + i + " 次应放行");
+        }
+        QuotaDecision limited = guard.decide(ref, "alice");
+        QuotaDecision.Limited rejected = assertInstanceOf(QuotaDecision.Limited.class, limited);
+        assertTrue(rejected.retryAfterNanos() > 0, "第 4 次必须给出正的等待时间");
+    }
+
+    @Test
+    void concurrencyNeverExceedsBurst() throws Exception {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        guard.publish(ref, config(1, 5, 1_000_000, 3), -1);
+
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        try {
+            List<Callable<QuotaDecision>> tasks = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                tasks.add(() -> guard.decide(ref, "alice"));
+            }
+            List<Future<QuotaDecision>> results = pool.invokeAll(tasks);
+            long allowed = 0;
+            for (Future<QuotaDecision> result : results) {
+                if (result.get() instanceof QuotaDecision.Allowed) allowed++;
+            }
+            assertEquals(3, allowed, "20 个并发请求只能有 burst 次被放行");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void subjectsAreIsolatedAndStateCarriesTtl() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        guard.publish(ref, config(1, 5, 1_000_000, 1), -1);
+
+        assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"));
+        assertInstanceOf(QuotaDecision.Limited.class, guard.decide(ref, "alice"));
+        assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "bob"), "不同主体必须互相独立");
+
+        Long ttl = template.getExpire(KEYS.stateKey(ref, "alice"));
+        assertTrue(ttl != null && ttl > 0, "主体状态键必须带 TTL，实际 " + ttl);
+    }
+
+    @Test
+    void refillHappensAfterOneStep() throws Exception {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        // 每秒 10 次、burst 1：步长 100ms。
+        guard.publish(ref, config(1, 10, 1_000_000, 1), -1);
+        assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"));
+        assertInstanceOf(QuotaDecision.Limited.class, guard.decide(ref, "alice"));
+
+        Thread.sleep(150);
+        assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"), "过一个步长后应恢复一次");
+    }
+
+    @Test
+    void projectionRejectsStaleAndConflictingEpochs() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+
+        assertEquals(PublishOutcome.APPLIED, guard.publish(ref, config(1, 5, 1_000_000, 3), -1));
+        assertEquals(PublishOutcome.STALE, guard.publish(ref, config(1, 5, 1_000_000, 3), 0),
+                "同 epoch 重放必须被判为过期写入");
+        assertEquals(PublishOutcome.CONFLICT, guard.publish(ref, config(2, 5, 1_000_000, 3), 7),
+                "期望 epoch 与现存不一致必须判为并发冲突");
+        assertEquals(PublishOutcome.APPLIED, guard.publish(ref, config(2, 5, 1_000_000, 3), 1));
+        assertEquals("2", template.opsForHash().get(KEYS.configKey(ref), "epoch"));
+    }
+
+    @Test
+    void tighteningConfigKeepsTheDebtInsteadOfRefillingTheBurst() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        guard.publish(ref, config(1, 5, 1_000_000, 3), -1);
+        for (int i = 0; i < 3; i++) {
+            assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"));
+        }
+        // 此时已欠到 now+600ms。收紧到每秒 10 次（步长 100ms、容忍 200ms），
+        // 若状态被重置就会重新发满 3 次突发；保留 TAT 则应立即受限。
+        guard.publish(ref, config(2, 10, 1_000_000, 3), 1);
+        assertInstanceOf(QuotaDecision.Limited.class, guard.decide(ref, "alice"));
+    }
+
+    @Test
+    void algorithmTagMismatchRequiresMigrationInsteadOfMixingState() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        guard.publish(ref, config(1, 5, 1_000_000, 3), -1);
+        assertInstanceOf(QuotaDecision.Allowed.class, guard.decide(ref, "alice"));
+
+        guard.publish(ref, new SharedQuotaConfig(2, 5, 1_000_000, 3, "sliding"), 1);
+        SharedQuotaUnavailableException failure = assertThrows(SharedQuotaUnavailableException.class,
+                () -> new SharedQuotaEvaluator(KEYS, new RedisSharedQuotaStore(template)).decide(ref, "alice"));
+        assertTrue(failure.getMessage().contains("ALGORITHM_MIGRATION_REQUIRED"));
+        // 策略层会把它当「不可用」处理，而不是继续用旧状态算。
+        assertInstanceOf(QuotaDecision.Rejected.class, guard.decide(ref, "alice"));
+    }
+
+    @Test
+    void missingConfigIsHandledByTheDeclaredPolicy() {
+        SharedQuotaRef ref = freshRef();
+        var closed = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        assertEquals("SHARED_QUOTA_UNAVAILABLE",
+                ((QuotaDecision.Rejected) closed.decide(ref, "alice")).reason());
+
+        var open = blockingGuard(QuotaFailurePolicy.FAIL_OPEN, null);
+        assertInstanceOf(QuotaDecision.Degraded.class, open.decide(ref, "alice"));
+    }
+
+    @Test
+    void unreachableRedisDegradesByPolicyInsteadOfHanging() {
+        // 指向一个必然拒绝连接的端口，验证故障策略而不是网络行为。
+        LettuceConnectionFactory dead = new LettuceConnectionFactory(
+                new RedisStandaloneConfiguration("127.0.0.1", 6399),
+                LettuceClientConfiguration.builder().commandTimeout(Duration.ofMillis(300)).build());
+        dead.afterPropertiesSet();
+        dead.start();
+        try {
+            var store = new RedisSharedQuotaStore(new StringRedisTemplate(dead));
+            var evaluator = new SharedQuotaEvaluator(KEYS, store);
+            SharedQuotaRef ref = freshRef();
+
+            var closed = new SharedQuotaGuard(evaluator,
+                    new SharedQuotaFailureHandler(KEYS, QuotaFailurePolicy.FAIL_CLOSED, null));
+            assertInstanceOf(QuotaDecision.Rejected.class, closed.decide(ref, "alice"));
+
+            var fallback = new SharedQuotaGuard(evaluator, new SharedQuotaFailureHandler(KEYS,
+                    QuotaFailurePolicy.LOCAL_FALLBACK, r -> new com.yakim.middleware.resilio.core.RateLimit(
+                            1, Duration.ofSeconds(1), 1)));
+            QuotaDecision first = fallback.decide(ref, "alice");
+            assertInstanceOf(QuotaDecision.Degraded.class, first);
+            assertInstanceOf(QuotaDecision.Limited.class, fallback.decide(ref, "alice"));
+        } finally {
+            dead.destroy();
+        }
+    }
+
+    @Test
+    void reactivePathSharesTheSameSemantics() {
+        SharedQuotaRef ref = freshRef();
+        var syncGuard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        syncGuard.publish(ref, config(1, 5, 1_000_000, 2), -1);
+
+        var reactiveGuard = new ReactiveSharedQuotaGuard(KEYS, new ReactiveSharedQuotaStore(reactiveTemplate),
+                new SharedQuotaFailureHandler(KEYS, QuotaFailurePolicy.FAIL_CLOSED, null));
+
+        assertEquals(new QuotaDecision.Allowed(1), reactiveGuard.decide(ref, "alice").block());
+        assertEquals(new QuotaDecision.Allowed(1), reactiveGuard.decide(ref, "alice").block());
+        assertInstanceOf(QuotaDecision.Limited.class, reactiveGuard.decide(ref, "alice").block());
+    }
+
+    @Test
+    void reactiveProjectionUsesTheSameEpochGuard() {
+        SharedQuotaRef ref = freshRef();
+        var reactiveGuard = new ReactiveSharedQuotaGuard(KEYS, new ReactiveSharedQuotaStore(reactiveTemplate),
+                new SharedQuotaFailureHandler(KEYS, QuotaFailurePolicy.FAIL_CLOSED, null));
+        assertEquals(1L, reactiveGuard.publish(ref, config(1, 5, 1_000_000, 3), -1).block());
+        assertEquals(-1L, reactiveGuard.publish(ref, config(1, 5, 1_000_000, 3), 0).block());
+        assertEquals(-2L, reactiveGuard.publish(ref, config(3, 5, 1_000_000, 3), 2).block());
+    }
+
+    private static SharedQuotaGuard blockingGuard(QuotaFailurePolicy policy,
+                                                  java.util.function.Function<SharedQuotaRef,
+                                                          com.yakim.middleware.resilio.core.RateLimit> rates) {
+        return new SharedQuotaGuard(new SharedQuotaEvaluator(KEYS, new RedisSharedQuotaStore(template)),
+                new SharedQuotaFailureHandler(KEYS, policy, rates));
+    }
+
+    private static SharedQuotaConfig config(long epoch, long permits, long periodMicros, int burst) {
+        return new SharedQuotaConfig(epoch, permits, periodMicros, burst, "gcra");
+    }
+
+    private static SharedQuotaRef freshRef() {
+        return new SharedQuotaRef("it", "shared", "q" + UUID.randomUUID().toString().substring(0, 8));
+    }
+
+    /** 本版本没有接受 URI 字符串的连接工厂构造器，这里显式拆解 host/port/库号。 */
+    private static LettuceConnectionFactory fromUri(String uri) {
+        URI parsed = URI.create(uri);
+        RedisStandaloneConfiguration standalone =
+                new RedisStandaloneConfiguration(parsed.getHost(), parsed.getPort());
+        String path = parsed.getPath();
+        if (path != null && path.length() > 1) {
+            standalone.setDatabase(Integer.parseInt(path.substring(1)));
+        }
+        return new LettuceConnectionFactory(standalone,
+                LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(2)).build());
+    }
+}

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-parent</artifactId><version>0.1.0-SNAPSHOT</version></parent>
+  <artifactId>yakim-resilio-spring-cloud-gateway</artifactId>
+  <description>Spring Cloud Gateway 适配：以 routeId 为稳定资源键，在路由前非阻塞准入</description>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-dependencies</artifactId><version>${spring-boot.version}</version><type>pom</type><scope>import</scope></dependency>
+    <dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-dependencies</artifactId><version>${spring-cloud.version}</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-core</artifactId></dependency>
+    <dependency><groupId>com.yakim.middleware.resilio</groupId><artifactId>yakim-resilio-adapter</artifactId></dependency>
+    <dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-gateway-server</artifactId></dependency>
+    <!-- Gateway 将 webflux 声明为可选依赖，这里显式补齐否则无法编译。 -->
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-webflux</artifactId><version>${spring-framework.version}</version></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-test</artifactId><version>${spring-framework.version}</version><scope>test</scope></dependency>
+    <dependency><groupId>org.springframework</groupId><artifactId>spring-context</artifactId><version>${spring-framework.version}</version><scope>test</scope></dependency>
+    <dependency><groupId>io.projectreactor</groupId><artifactId>reactor-test</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+  </dependencies>
+</project>

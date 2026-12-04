@@ -1,9 +1,9 @@
-package com.yakim.middleware.resilio.spring;
+package com.yakim.middleware.resilio.adapter;
 
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.LocalGuard;
 import com.yakim.middleware.resilio.core.LocalPolicy;
-
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -19,35 +19,29 @@ public final class FixedPolicySource implements GovernancePolicySource {
     public FixedPolicySource(Map<String, LocalGuard> guards) {
         var copy = new LinkedHashMap<String, LocalGuard>();
         guards.forEach((key, guard) -> {
-            if (!guard.policy().resourceKey().equals(key)) {
-                throw new IllegalArgumentException("资源键与策略不一致: " + key);
-            }
+            if (!guard.policy().resourceKey().equals(key)) throw new IllegalArgumentException("资源键与策略不一致: " + key);
             if (copy.put(key, guard) != null) throw new IllegalArgumentException("资源键重复: " + key);
         });
         this.guards = Map.copyOf(copy);
     }
 
-    public static FixedPolicySource of(java.util.Collection<LocalGuard> guards) {
+    public static FixedPolicySource of(Collection<LocalGuard> guards) {
         var map = new LinkedHashMap<String, LocalGuard>();
         for (LocalGuard guard : guards) map.put(guard.policy().resourceKey(), guard);
         return new FixedPolicySource(map);
     }
 
-    @Override
-    public Optional<Admission> acquire(String resourceKey) {
+    @Override public Optional<Admission> acquire(String resourceKey) {
         LocalGuard guard = guards.get(resourceKey);
         return guard == null ? Optional.empty() : Optional.of(guard.tryAcquire());
     }
 
-    @Override
-    public Optional<String> policyId(String resourceKey) {
+    @Override public Optional<String> policyId(String resourceKey) {
         LocalGuard guard = guards.get(resourceKey);
         return guard == null ? Optional.empty() : Optional.of(guard.policy().policyId());
     }
 
-    public Set<String> resourceKeys() {
-        return guards.keySet();
-    }
+    public Set<String> resourceKeys() { return guards.keySet(); }
 
     public Optional<LocalPolicy> policy(String resourceKey) {
         LocalGuard guard = guards.get(resourceKey);

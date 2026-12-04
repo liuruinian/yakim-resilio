@@ -967,3 +967,114 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 - 未在真实 K8s 集群重跑 18 项验收；已将 v1 兼容矩阵与多资源用例放在单测层。真实环境仍为第三批的 v1 数据，需要一次重新发布才能切到 v2。
 - 删除速率规则会直接丢弃该规则债务，属于放宽而非保守迁移；发布前的人工审阅与审计记录是当前唯一约束，尚无自动风险评分。
 - 未做资源数上限以外的基数预算（静态资源 1,000、动态 subject 10,000 仍未建模）、未做 Redis 共享配额、管理台与正式 Helm/HA。
+
+## 第六批：WebFlux 与 Gateway 适配（补全 M2 数据面）
+
+### 范围与结构
+
+- 第四批只做了 Servlet MVC；本批补 WebFlux 与 Spring Cloud Gateway，M2 的“无 event loop 阻塞”有了可测证据；Feign 与 CircuitBreakerFactory 仍留到下一批（provider 合约与 M2 退出条件相关）。
+- 新增 `yakim-resilio-adapter`：抽出 `GovernancePolicySource`、`FixedPolicySource`、`RejectionCode`、`AdmissionResults`。这三项原本在 `-spring` 里，而 `-spring` 依赖 spring-webmvc；若不复用则 WebFlux/Gateway 只能复制策略来源或强行引入 MVC。
+- 新增 `yakim-resilio-webflux`（依赖 adapter + spring-webflux）与 `yakim-resilio-spring-cloud-gateway`（依赖 adapter + spring-cloud-gateway-server）。
+
+### 关键决策
+
+- **资源键来源与 MVC 不同**：WebFilter 阶段取不到 `HandlerMethod`，故只能按路由模板匹配（`PathPattern`，不用原始 URI）；Gateway 直接用路由表的 `routeId`，稳定且低基数。
+- **Gateway 只治理显式列入的路由**：未列入 `gateway.route-resources` 的路由原样放行。网关一旦默认 fail-closed，新增未登记路由会直接影响全站。
+- **订阅时准入**：`Mono.defer` 保证每次订阅单独取额；同一 Publisher 多次订阅得到多个独立 Lease，与方案“每个订阅独立 lease”一致。
+- **终止语义**：`doFinally` 按信号分类，`CANCEL` → CANCELLED（不计依赖失败），`ON_ERROR` → FAILURE，正常完成按响应码分类；Lease 自身 CAS 去重保证重复回调不二次释放。
+- **无阻塞**：准入仅内存 CAS 与短临界区，无 I/O、无 ThreadLocal 传播，可直接跑在 event loop。
+- **装配拆分**：把策略来源 bean 从 Servlet 自动配置中抽出为 `ResilioPolicySourceAutoConfiguration`（与 Web 类型无关），Servlet/Reactive/Gateway 三类自动配置共用同一条源与同一份配置；`-webflux` / `-spring-cloud-gateway` 在 starter 中是 optional 依赖，不在类路径时对应自动装配自动跳过。
+
+### 验收证据
+
+- 新增 18 项测试：WebFlux 10 项（放行一次并释放、未匹配路由不受治理、429 + Retry-After、503 并发、缺策略拒绝/可放行、错误计失败、4xx 不计失败、取消只释放一次且不开熔断、每订阅独立 Lease），Gateway 8 项（同组语义 + routeId 未列入不治理 + 无路由属性直接放行）。
+- 全量 137 项测试在 Java 17.0.16 与 21.0.10 均 BUILD SUCCESS；默认 SDK 构建 70 项通过；`jdeps` 仍仅 `java.base`。
+
+### 本批未尽事项
+
+- Feign 与 Spring Cloud `CircuitBreakerFactory` 适配未做，M2 退出条件中的“provider 冲突”尚未取证。
+- 未做 SSE/流式请求的首包/idle/overall 超时分离；流式场景下并发占用贯穿整个会话。
+- WebFlux 未做身份维度（未使用 Reactor Context 传递主体）；需按真实身份分桶时仍待设计。
+
+## 第七批：出站熔断与 Feign 适配（关闭 M2）
+
+### 合约核实
+
+- 以本地 `spring-cloud-commons:5.0.0`（对应 Spring Cloud 2025.0.0）的字节码为准：`CircuitBreakerFactory<CONF, CONFB extends ConfigBuilder<CONF>>` 继承 `AbstractCircuitBreakerFactory`，`configure(consumer, ids...)` 由基类实现（`configBuilder(id)` → consumer → `build()` → 写入内部 map），`create(id)` 与 `configureDefault` 子类实现；`CircuitBreaker` 只要求 `run(Supplier, Function)`，`ReactiveCircuitBreaker` 要求 `run(Mono, Function)` 与 `run(Flux, Function)`。
+- 该版本没有现成的 `CircuitBreakerConfig` 类，因此配置类型由本适配器自定义，不复制 Resilience4j 代码。
+
+### 实现
+
+- core 新增 `LocalCircuitBreaker`：只含熔断语义的独立熔断器，复用内部状态机；同一 `Permit` 只能结算一次，重复结算被忽略；凭证跨实例使用直接报错。
+- 新增 `yakim-resilio-spring-cloud-circuitbreaker`：阻塞与响应式两个工厂、`ResilioCircuitConfig`（百分比语义）、`CircuitOpenException`、`CircuitBreakerProviderGuard`。
+- Feign 不需要单独包装 `Feign.Client`：开启 `feign.circuitbreaker.enabled` 后，Spring Cloud OpenFeign 从容器取 `CircuitBreakerFactory`，本适配器即生效。
+
+### 关键决策
+
+- **先记账再走 fallback**：先 `complete(FAILURE)` 再调 fallback，因此“fallback 成功”不会掩盖原调用失败（红线 7）；已用“两次 fallback 成功仍能打开熔断”验证。
+- **不自动择一 provider**：自动配置刻意不加 `@ConditionalOnMissingBean`；两个 `CircuitBreakerFactory` 共存时由启动期守卫直接失败，把冲突暴露在部署阶段，而不是靠 Bean 顺序在流量上裁决。
+- **配置在首次使用时固化**：与内核“重配置不得重置状态”一致；后续 `configure` 只对尚未创建的 id 生效，已在文档与注释声明。
+- **百分比 → 基点夹到 1~10000**：避免 `0` 被误读为禁用；`maxWaitDurationInHalfOpenState=0`（Resilience4j 的“不限”）无法表达，已在配置类注释与 README 标注。
+- **取消只记 CANCELLED**：响应式取消不计入失败，避免客户端断连把上游“熔断”掉。
+
+### 验收证据
+
+- 新增 29 项测试：core 7（阈值触发与重试建议、半开探针、取消不记成功、重复结算被忽略、跳实例凭证被拒、慢调用单独触发、熵源采样），CircuitBreaker 20（阻塞 9：成功/异常/失败优先于 fallback/开路不调用上游/半开恢复/按 id 隔离/默认值/状态跨 create 共享/非法阈值创建期失败；响应式 6：Mono 成功、错误先记账再 fallback、取消不记失败、开路抛 `CircuitOpenException`、Flux 完成、每订阅独立；守卫 5：无/单 provider 通过、两类冲突各自失败、阻塞+响应式可共存），starter 2（开关默认关闭、冲突导致启动失败）。
+- 全量 166 项测试在 Java 17.0.16 与 21.0.10 均 BUILD SUCCESS；默认 SDK 构建 77 项通过；`jdeps` 仍仅 `java.base`。
+
+### 本批未尽事项
+
+- 未包含完整 Spring Cloud OpenFeign 端到端集成测试（需假服务端、负载均衡器）；本批验证的是 Feign 所依赖的 `CircuitBreakerFactory` 合约调用序列。
+- 未做按响应码/业务码（如 `R.fail`）自动判定失败：当前由调用方决定是否计失败；方案要求的业务域配置仍未建模。
+- 出站阈值目前来自 Spring Cloud 标准配置，尚未与签名快照统一；入站快照与出站配置仍是两条配置路径。
+- M2 的“无 event loop 阻塞”已有 WebFlux/Gateway 单测证据，但尚未做 BlockHound 级别的运行期断言。
+
+## 第八批：Redis 共享配额（判定引擎 + 真实 Redis 验收）
+
+### 范围与取舍
+
+本批交付**跨 Pod 共享配额的判定引擎**，而非端到端接线：`GovernancePolicySource.acquire(String resourceKey)` 没有 subject 维度，入站适配器的 subject 注入是独立设计（方案中的动态 subject 一节），不能在同一个切片里假装完成。因此本批产物是可被上层调用的 `QuotaDecision`，MVC/WebFlux/Gateway 的接线留待 subject 维度落地后一并做。
+
+### 实现
+
+- 新增 `yakim-resilio-redis`（`control-plane` profile）：`SharedQuotaRef`（环境/域/quotaId 三段稳定身份）、`SharedQuotaKeys`（hash tag + HMAC 主体摘要）、`SharedQuotaConfig`（权威参数 + 精度校验）、`SharedQuotaScripts`（`code:value` 结果编码）、`RedisSharedQuotaStore` / `ReactiveSharedQuotaStore`、`SharedQuotaEvaluator`、`SharedQuotaFailureHandler`、`SharedQuotaGuard` / `ReactiveSharedQuotaGuard`。
+- 两份 Lua：`shared-quota-evaluate.lua`（读配置 + `TIME` + GCRA + 写债务 + TTL）与 `shared-quota-project.lua`（epoch 单调 CAS 投影）。
+- 本地闸门新增 `scripts/local-integration.py redis-gate`：在 `yakim-resilio-local` 内起一次性 Redis 7.4（关持久化），按既有方式从本机镜像库导入各节点 containerd，端口转发后跑 failsafe 验收；缺少 `RESILIO_TEST_REDIS_URI` 时测试直接失败，不静默跳过。
+
+### 关键决策
+
+- **时间用微秒而非纳秒**：Lua 只有双精度，纳秒级 epoch 约 `1.7e18`，超 `2^53`；微秒级约 `1.7e15` 仍在安全区，并在构造期强制 `(burst-1)*step <= 2^52`，超限拒绝发布而不是运行期丢精度。
+- **脚本返回单字符串 `code:value`**：阻塞与响应式客户端对数组结果的映射语义不同，统一成一条 bulk string 避免两侧解析分叉。
+- **用 `EVAL` 而非 `EVALSHA`**：全文下发换来「确定只执行一次」；改缓存必须连同 `NOSCRIPT` 一次性重发一起改，不能只换命令。
+- **状态跨配置变更保留 TAT**：换参数不清空、不换算债务，直接沿用绝对时间的 TAT 与新容忍窗口。收紧配置立即受限（已用真实 Redis 断言：发满 3 次后把步长从 200ms 收到 100ms，下一次立刻拒绝），不会因换配置白送一次突发；换算公式在 Lua 里会溢出双精度，故不采用。
+- **算法标签记录在状态里**：标签不一致返回 `ALGORITHM_MIGRATION_REQUIRED` 走故障策略，禁止两种算法混算同一份状态；换算法必须迁移。
+- **故障策略无默认值**：`FAIL_CLOSED` / `LOCAL_FALLBACK` / `FAIL_OPEN` 必须显式声明；`LOCAL_FALLBACK` 构造期强制提供独立的每实例速率，且保底条目数有上限，满容后拒绝新主体而不是淘汰已有桶。
+- **只吞「权威不可用」**：`SharedQuotaUnavailableException` 与 `DataAccessException` 走降级；未知返回码、非法 subject 等编码缺陷原样抛出，不被降级掩盖。
+- **投影不做降级**：`STALE` / `CONFLICT` 必须由调用方读取现存 epoch 后重新决策，不能重试同一次写入。
+
+### 验收证据
+
+- 新增 28 项单测（键布局与同 slot CRC16、配置精度与参数校验、三种策略与保底容量、结果翻译与异常边界）+ 11 项真实 Redis 验收（突发与等待、20 并发不超额、主体隔离与 TTL、一个步长后恢复、epoch 单调/并发冲突、收紧配置不白送突发、算法标签迁移、缺失配置与不可达 Redis 的策略行为、响应式与阻塞一致、响应式投影）。
+- `python scripts/local-integration.py redis-gate` 在本地 K8s 集群内跑通，报告写入 `target/local-integration-report/redis-gate.json`。
+- 全量 194 项测试 BUILD SUCCESS；默认 SDK 构建仍通过；`git diff --check` 干净。
+
+### 本批未尽事项
+
+- **未接入入站适配器**：需要 subject 维度（方案中的动态 subject/JWT 声明映射）先在 `GovernancePolicySource` 上落地。
+- **仅验证单节点 Redis**：Cluster 的同 slot 特性用 CRC16 单测断言，主从切换下的丢扣减只用文档声明（不承诺零超发）；真实 Cluster 与主从切换演练未做。
+- **控制面未写入共享配额**：`SharedQuotaEvaluator.publish` 已可用并有真实 Redis 验证，但控制面的发布 API / SQL 投影尚未接上，且出站阈值与共享配额配置仍是两条路径。
+- 改算法/改身份需要人工清状态键，尚无自动化迁移工具；`EVALSHA` 脚本缓存与 `NOSCRIPT` 重发未做。
+
+## 剩余工作规划（对应 787–790 中尚未完成部分）
+
+按依赖与可验证性排序；每批均要求可独立构建、可单独验收。
+
+| 批次 | 范围 | 主要阻塞/风险 |
+|---|---|---|
+| 第九批 | Redis 共享配额入站接线：`GovernancePolicySource` 的 subject 维度、控制面发布 API 与 SQL 投影、Cluster/主从切换演练 | 需先定 subject 抽取与降级口径；主从切换会丢已确认扣额，不得承诺零超发 |
+| 第十批 | 控制面正式安全与治理：OIDC 登录、RBAC、审批、SQL 审计导出、机器身份 | 需可用 OIDC issuer；本机只能用测试 IdP，不能声称为生产安全 |
+| 第十一批 | 管理台（8 类页面） | 工作量大；需与后端 API 同步交付，不能只交静态页 |
+| 第十二批 | 性能与长稳：jcstress/Lincheck、JMH、k6、24h 长稳、正式 Helm/HA | 需固定硬件与压测口径；24h 长稳无法在单次会话内完成 |
+| 待定 | 基数预算（静态资源/动态 subject）、SSE 超时分离、`afterCompletion` 保底释放、删除规则的风险评分、出站阈值并入快照 | 均可在现有模块内增量完成，优先级次于上述功能批次 |
+
+不将“全部补齐”整体声明为已完成：上述每批仍需要独立的实现、测试与验收证据。

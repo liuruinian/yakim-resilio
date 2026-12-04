@@ -2,7 +2,7 @@ package com.yakim.middleware.resilio.spring.boot;
 
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.rule.nacos.SignedPolicyRuntime;
-import com.yakim.middleware.resilio.spring.GovernancePolicySource;
+import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import java.util.Optional;
 import java.util.Set;
 
