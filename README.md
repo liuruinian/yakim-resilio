@@ -345,6 +345,15 @@ python scripts/local-integration.py redis-gate
 
 该项 13 条用例覆盖突发与等待、20 并发不超额、主体隔离与 TTL、一个步长后恢复、epoch 单调/并发冲突、收紧配置不白送突发、算法标签迁移、缺失配置与 Redis 不可达的策略行为、响应式与阻塞语义一致、响应式投影，以及**响应式门面按规则自带策略分派**（FAIL_CLOSED 与 LOCAL_FALLBACK 给出不同结论）。缺少 `RESILIO_TEST_REDIS_URI` 时测试直接失败，不会静默跳过。
 
+控制面另有真实 PG/Redis 闸门（含迁移 DDL 与鉴权审计表）：
+
+```bash
+python scripts/local-integration.py quota-gate
+```
+
+11 条用例覆盖 V2/V3 迁移 DDL、部分索引、epoch 递增与 16 线程并发、投影游标、重复投影判 STALE、
+发布→投影→Lua 全链路，以及审计表的 GRANTED/DENIED 落库与 **数据库层 CHECK 约束**（不合法的 result 写不进去）。
+
 详细路线见 [实施方案](yakim-resilio_自研治理框架实施方案.md)。方案中的宿主项目与本地文件链接属于设计依据，并非本仓库的运行依赖。
 
 ## 许可证

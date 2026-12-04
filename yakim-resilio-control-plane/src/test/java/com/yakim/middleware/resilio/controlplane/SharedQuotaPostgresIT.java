@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
@@ -11,6 +12,7 @@ import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.controlplane.app.SharedQuotaService;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaSpec;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaStore;
+import com.yakim.middleware.resilio.controlplane.infrastructure.SecurityAuditMapper;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaJdbcStore;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaMapper;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaRedisSink;
@@ -74,12 +76,14 @@ class SharedQuotaPostgresIT {
 
     @BeforeAll
     static void prepare() throws Exception {
-        applySharedQuotaDdlIfAbsent();
+        applyDdlIfAbsent("V2__shared_quota.sql", "resilio.shared_quota");
+        applyDdlIfAbsent("V3__security_audit.sql", "resilio.security_audit");
         UnpooledDataSource dataSource =
                 new UnpooledDataSource("org.postgresql.Driver", URL, USER, PASSWORD);
         Configuration configuration = new Configuration(
                 new Environment("it", new JdbcTransactionFactory(), dataSource));
         configuration.addMapper(SharedQuotaMapper.class);
+        configuration.addMapper(SecurityAuditMapper.class);
         factory = new SqlSessionFactoryBuilder().build(configuration);
 
         redisFactory = fromUri(REDIS_URI);
@@ -95,6 +99,7 @@ class SharedQuotaPostgresIT {
         try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM resilio.shared_quota WHERE environment = 'it-" + RUN + "'");
+            statement.executeUpdate("DELETE FROM resilio.security_audit WHERE actor LIKE 'it-" + RUN + "%'");
         }
         if (redisFactory != null) redisFactory.destroy();
     }
@@ -250,6 +255,57 @@ class SharedQuotaPostgresIT {
         }
     }
 
+    @Test
+    void securityAuditPersistsGrantedAndDeniedRowsWithReason() throws Exception {
+        String grantor = "it-" + RUN + "-user";
+        String rejected = "it-" + RUN + "-anon";
+        try (SqlSession session = factory.openSession(true)) {
+            SecurityAuditMapper mapper = session.getMapper(SecurityAuditMapper.class);
+            mapper.record(grantor, "quota:write", "GRANTED", "");
+            mapper.record(rejected, "quota:write", "DENIED", "ROLE_REQUIRED");
+        }
+
+        try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             java.sql.PreparedStatement statement = connection.prepareStatement(
+                     "SELECT actor, result, reason, created_at IS NOT NULL AS has_time "
+                             + "FROM resilio.security_audit WHERE actor IN (?, ?) ORDER BY id")) {
+            statement.setString(1, grantor);
+            statement.setString(2, rejected);
+            try (ResultSet rows = statement.executeQuery()) {
+                assertTrue(rows.next(), "通过的记录必须落库");
+                assertEquals("GRANTED", rows.getString("result"));
+                assertEquals("", rows.getString("reason"));
+                assertTrue(rows.getBoolean("has_time"), "created_at 必须有默认值");
+
+                assertTrue(rows.next(), "被拒的记录也必须落库");
+                assertEquals("DENIED", rows.getString("result"));
+                assertEquals("ROLE_REQUIRED", rows.getString("reason"), "原因码必须保留，否则无法排查暴力尝试");
+                assertFalse(rows.next());
+            }
+        }
+    }
+
+    @Test
+    void auditResultIsConstrainedByTheDatabaseNotJustByJava() throws Exception {
+        // 校验约束是否真的建了：如果只在 Java 里枚举，一条手工 SQL 就能写进非法状态。
+        try (SqlSession session = factory.openSession(true)) {
+            SecurityAuditMapper mapper = session.getMapper(SecurityAuditMapper.class);
+            assertThrows(org.apache.ibatis.exceptions.PersistenceException.class,
+                    () -> mapper.record("it-" + RUN + "-bad", "quota:write", "MAYBE", ""));
+        }
+    }
+
+    @Test
+    void auditTableDeclaresItsIndexes() throws Exception {
+        try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             Statement statement = connection.createStatement()) {
+            assertTrue(exists(statement, "SELECT to_regclass('resilio.security_audit') IS NOT NULL"));
+            assertTrue(exists(statement, "SELECT EXISTS (SELECT 1 FROM pg_indexes "
+                    + "WHERE schemaname='resilio' AND indexname='security_audit_actor')"),
+                    "排查「某主体连续被拒」依赖 actor 索引");
+        }
+    }
+
     private static SharedQuotaRef newRef(String label) {
         return new SharedQuotaRef("it-" + RUN, "qa", label + "-" + UUID.randomUUID().toString().substring(0, 6));
     }
@@ -280,20 +336,19 @@ class SharedQuotaPostgresIT {
      * 直接把迁移文本执行一遍，验证 DDL 在真实 PG 上可执行。
      * 刻意不走 Flyway：本地库的迁移历史由既有 Job 维护，这里不该改动它。
      */
-    private static void applySharedQuotaDdlIfAbsent() throws Exception {
+    private static void applyDdlIfAbsent(String migration, String table) throws Exception {
         try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
              Statement statement = connection.createStatement()) {
-            if (exists(statement, "SELECT to_regclass('resilio.shared_quota') IS NOT NULL")) return;
-            for (String sql : migrationStatements()) {
+            if (exists(statement, "SELECT to_regclass('" + table + "') IS NOT NULL")) return;
+            for (String sql : migrationStatements(migration)) {
                 statement.execute(sql);
             }
         }
     }
 
-    private static List<String> migrationStatements() throws IOException {
-        try (InputStream in = SharedQuotaPostgresIT.class
-                .getResourceAsStream("/db/migration/V2__shared_quota.sql")) {
-            assertNotNull(in, "找不到迁移脚本");
+    private static List<String> migrationStatements(String migration) throws IOException {
+        try (InputStream in = SharedQuotaPostgresIT.class.getResourceAsStream("/db/migration/" + migration)) {
+            assertNotNull(in, "找不到迁移脚本 " + migration);
             String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             List<String> statements = new ArrayList<>();
             for (String chunk : text.split(";")) {
