@@ -11,9 +11,12 @@ import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.controlplane.app.SharedQuotaService;
 import com.yakim.middleware.resilio.controlplane.domain.ApprovalState;
+import com.yakim.middleware.resilio.controlplane.domain.CommandRejected;
+import com.yakim.middleware.resilio.controlplane.domain.ReleaseApprovalGate;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaSpec;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaStore;
 import com.yakim.middleware.resilio.controlplane.infrastructure.ApprovalMapper;
+import com.yakim.middleware.resilio.controlplane.infrastructure.JdbcReleaseApprovalGate;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SecurityAuditMapper;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaJdbcStore;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaMapper;
@@ -355,6 +358,63 @@ class SharedQuotaPostgresIT {
                     "仍为 PENDING 的审批不能当作已批准");
             assertTrue(mapper.approvedHashes("release:create", target, "e".repeat(64)).isEmpty(),
                     "内容摘要不符就不能放行");
+        }
+    }
+
+    @Test
+    void releaseGateRequiresAnApprovedApprovalForThatExactContent() throws Exception {
+        String target = "app-" + RUN + "-gate";
+        String approvedHash = "1".repeat(64);
+        String otherHash = "2".repeat(64);
+        try (SqlSession session = factory.openSession(true)) {
+            ApprovalMapper mapper = session.getMapper(ApprovalMapper.class);
+            ReleaseApprovalGate gate = new JdbcReleaseApprovalGate(mapper);
+
+            // 1) 没有任何审批：必须拒绝，而且原因码要能区分「缺审批」与「没权限」。
+            CommandRejected missing = assertThrows(CommandRejected.class,
+                    () -> gate.requireApproved("release:create", target, approvedHash));
+            assertEquals(CommandRejected.Kind.FORBIDDEN, missing.kind());
+            assertEquals("APPROVAL_REQUIRED", missing.getMessage());
+
+            // 2) 批准了 H1，但想发 H2：内容不符必须拒——这才是「审批的是内容」的意义。
+            UUID id = UUID.randomUUID();
+            mapper.insert(id, "release:create", target, approvedHash, "发布 H1", "it-" + RUN + "-gate-req",
+                    Instant.now().plusSeconds(3600));
+            mapper.decide(id, ApprovalState.APPROVED, "it-" + RUN + "-approver", "同意", false, Instant.now());
+
+            gate.requireApproved("release:create", target, approvedHash);   // 不抛就通过
+            CommandRejected changed = assertThrows(CommandRejected.class,
+                    () -> gate.requireApproved("release:create", target, otherHash));
+            assertEquals("APPROVAL_REQUIRED", changed.getMessage());
+        }
+    }
+
+    @Test
+    void pendingApprovalIsNotEnoughToPublish() throws Exception {
+        String target = "app-" + RUN + "-pending";
+        String hash = "3".repeat(64);
+        try (SqlSession session = factory.openSession(true)) {
+            ApprovalMapper mapper = session.getMapper(ApprovalMapper.class);
+            mapper.insert(UUID.randomUUID(), "release:create", target, hash, "待审批",
+                    "it-" + RUN + "-pending-req", Instant.now().plusSeconds(3600));
+
+            ReleaseApprovalGate gate = new JdbcReleaseApprovalGate(mapper);
+            CommandRejected rejected = assertThrows(CommandRejected.class,
+                    () -> gate.requireApproved("release:create", target, hash));
+            assertEquals("APPROVAL_REQUIRED", rejected.getMessage(),
+                    "提交了不算批准，只有 APPROVED 才能放行");
+        }
+    }
+
+    @Test
+    void gateRefusesToDecideWithoutAContentHash() throws Exception {
+        try (SqlSession session = factory.openSession(true)) {
+            ReleaseApprovalGate gate = new JdbcReleaseApprovalGate(session.getMapper(ApprovalMapper.class));
+            // 无法证明「批的是什么」时不能放行。
+            CommandRejected rejected = assertThrows(CommandRejected.class,
+                    () -> gate.requireApproved("release:create", "app-" + RUN, " "));
+            assertEquals(CommandRejected.Kind.INVALID, rejected.kind());
+            assertEquals("APPROVAL_HASH_REQUIRED", rejected.getMessage());
         }
     }
 
