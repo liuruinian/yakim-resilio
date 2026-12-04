@@ -292,6 +292,18 @@ POST /api/v1/shared-quotas/project?limit=50
 - **只有 APPLIED / STALE 推进 `projected_epoch`**：`CONFLICT`（Redis 版本比控制面认知更新，说明有人绕过控制面改过）与 `UNAVAILABLE` 一律保留待投影，下一轮重试。
 - **定时驱动未做**：投影需要调度器或运维触发，本批只给手动端点。
 - 参数校验复用 `SharedQuotaConfig`，确保「控制面允许发布的参数」与「Lua 能安全计算的参数」是同一套。
+- **两套 epoch 哨兵必须对齐**：PG 用 `projected_epoch = 0` 表示「从未投影」，Redis 脚本要求「键不存在」传 `-1`；直接把 `0` 传下去会被判成 `CONFLICT`（已由真实闸门抓到）。
+
+真实 PG + Redis 验收：
+
+```bash
+python scripts/local-integration.py quota-gate
+```
+
+该项 8 条用例在真实 PostgreSQL 16 与真实 Redis 7.4 上运行：迁移 DDL 与部分索引、同一配额 epoch 严格递增、
+16 线程并发发布不重号、参数取最新一次、投影游标只前进不回退、失败不推进进度、
+重复投影判为 `STALE`，以及**发布 → 投影 → Lua 判定**的完整链路（`burst=2` 时只放行两次）。
+缺少 `RESILIO_TEST_DB_*` / `RESILIO_TEST_REDIS_URI` 时直接失败。
 
 真实 Redis 验收（K8s 内一次性部署 + 端口转发）：
 

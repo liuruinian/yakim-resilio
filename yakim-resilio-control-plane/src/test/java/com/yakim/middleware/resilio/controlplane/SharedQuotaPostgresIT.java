@@ -1,0 +1,330 @@
+package com.yakim.middleware.resilio.controlplane;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
+import com.yakim.middleware.resilio.controlplane.app.SharedQuotaService;
+import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaSpec;
+import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaStore;
+import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaJdbcStore;
+import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaMapper;
+import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaRedisSink;
+import com.yakim.middleware.resilio.redis.RedisSharedQuotaStore;
+import com.yakim.middleware.resilio.redis.SharedQuotaEvaluator;
+import com.yakim.middleware.resilio.redis.SharedQuotaKeys;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/**
+ * 真实 PostgreSQL + 真实 Redis 的共享配额验收。
+ * <p>
+ * 存在的理由：{@code SharedQuotaMapper} 的 SQL（UPSERT 内递增 epoch、{@code RETURNING}、
+ * 部分索引、{@code WHERE projected_epoch < epoch} 条件更新）用假 store 根本测不到，
+ * 而这些正是「看起来写完了、一跑就错」的地方。
+ * <p>
+ * 缺环境变量时直接失败，不静默跳过。
+ */
+class SharedQuotaPostgresIT {
+    private static final String URL = required("RESILIO_TEST_DB_URL");
+    private static final String USER = required("RESILIO_TEST_DB_USERNAME");
+    private static final String PASSWORD = required("RESILIO_TEST_DB_PASSWORD");
+    private static final String REDIS_URI = required("RESILIO_TEST_REDIS_URI");
+    private static final String SECRET = required("RESILIO_TEST_SUBJECT_SECRET");
+
+    private static final String RUN = UUID.randomUUID().toString().substring(0, 8);
+    private static SqlSessionFactory factory;
+    private static StringRedisTemplate redis;
+    private static LettuceConnectionFactory redisFactory;
+
+    @BeforeAll
+    static void prepare() throws Exception {
+        applySharedQuotaDdlIfAbsent();
+        UnpooledDataSource dataSource =
+                new UnpooledDataSource("org.postgresql.Driver", URL, USER, PASSWORD);
+        Configuration configuration = new Configuration(
+                new Environment("it", new JdbcTransactionFactory(), dataSource));
+        configuration.addMapper(SharedQuotaMapper.class);
+        factory = new SqlSessionFactoryBuilder().build(configuration);
+
+        redisFactory = fromUri(REDIS_URI);
+        redisFactory.afterPropertiesSet();
+        redisFactory.start();
+        redis = new StringRedisTemplate(redisFactory);
+        assertEquals("PONG", redis.execute(
+                (org.springframework.data.redis.connection.RedisConnection connection) -> connection.ping()));
+    }
+
+    @AfterAll
+    static void cleanUp() throws Exception {
+        try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM resilio.shared_quota WHERE environment = 'it-" + RUN + "'");
+        }
+        if (redisFactory != null) redisFactory.destroy();
+    }
+
+    @Test
+    void ddlCreatesTableAndPartialIndex() throws Exception {
+        try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             Statement statement = connection.createStatement()) {
+            assertTrue(exists(statement, "SELECT to_regclass('resilio.shared_quota') IS NOT NULL"),
+                    "迁移脚本必须真正建出表");
+            assertTrue(exists(statement,
+                            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname='resilio' "
+                                    + "AND indexname='shared_quota_pending')"),
+                    "待投影部分索引必须存在");
+            // 部分索引只覆盖落后行：让 planner 用到它需要谓词与索引定义一致。
+            assertTrue(exists(statement,
+                            "SELECT pg_get_expr(indpred, indrelid) LIKE '%projected_epoch%' "
+                                    + "FROM pg_index WHERE indexrelid = 'resilio.shared_quota_pending'::regclass"),
+                    "索引谓词必须基于 projected_epoch");
+        }
+    }
+
+    @Test
+    void publishKeepsEpochStrictlyIncreasingPerQuota() {
+        SharedQuotaRef ref = newRef("monotonic");
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            assertEquals(1L, store.publish(spec(ref, 5)));
+            assertEquals(2L, store.publish(spec(ref, 6)), "同一配额再次发布必须拿到更大的 epoch");
+            assertEquals(3L, store.publish(spec(ref, 7)));
+            assertEquals(1L, store.publish(spec(newRef("other"), 5)), "不同配额各自从 1 开始");
+        }
+    }
+
+    @Test
+    void bulkPublishPersistsLatestParametersWithTheHighestEpoch() {
+        SharedQuotaRef ref = newRef("latest");
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            for (int i = 1; i <= 3; i++) store.publish(spec(ref, i * 10L));
+
+            SharedQuotaStore.Pending row = store.find(ref).orElseThrow();
+            assertEquals(3L, row.epoch());
+            assertEquals(30L, row.spec().permits(), "参数必须是最新一次发布的值，而不是首次的值");
+            assertEquals(0L, row.projectedEpoch(), "尚未投影");
+        }
+    }
+
+    @Test
+    void pendingOnlyReturnsRowsBehindAndAdvanceIsMonotonic() {
+        SharedQuotaRef ref = newRef("pending");
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            store.publish(spec(ref, 5));
+            store.publish(spec(ref, 6));
+
+            SharedQuotaStore.Pending row = pendingFor(store, ref);
+            assertEquals(2L, row.epoch());
+            assertEquals(0L, row.projectedEpoch());
+
+            assertTrue(store.markProjected(row.id(), 2L));
+            assertEquals(2L, store.find(ref).orElseThrow().projectedEpoch());
+            assertFalse(pendingContains(store, ref), "投影完成后不应再出现在待投影列表里");
+            assertFalse(store.markProjected(row.id(), 2L), "重复推进必须是无操作，不能把进度写回退");
+        }
+    }
+
+    @Test
+    void failureReasonIsRecordedWithoutAdvancingProgress() {
+        SharedQuotaRef ref = newRef("reason");
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            store.publish(spec(ref, 5));
+            SharedQuotaStore.Pending row = pendingFor(store, ref);
+
+            store.markReason(row.id(), "UNAVAILABLE");
+            assertEquals(0L, store.find(ref).orElseThrow().projectedEpoch(), "失败不得推进进度");
+            assertTrue(pendingContains(store, ref), "失败后必须仍然待投影，下一轮重试");
+        }
+    }
+
+    @Test
+    void concurrentPublishesNeverShareAnEpoch() throws Exception {
+        SharedQuotaRef ref = newRef("race");
+        int threads = 16;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Callable<Long>> tasks = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                tasks.add(() -> {
+                    // 每个线程独立 session：SqlSession 不是线程安全的。
+                    try (SqlSession session = factory.openSession(true)) {
+                        return new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class)).publish(spec(ref, 5));
+                    }
+                });
+            }
+            Set<Long> epochs = new HashSet<>();
+            for (Future<Long> future : pool.invokeAll(tasks)) {
+                assertTrue(epochs.add(future.get()), "并发发布拿到了重复 epoch");
+            }
+            assertEquals(threads, epochs.size());
+            assertEquals((long) threads, epochs.stream().mapToLong(Long::longValue).max().orElseThrow());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void publishThenProjectEndsUpEnforcedByTheLuaScript() {
+        SharedQuotaRef ref = newRef("e2e");
+        SharedQuotaKeys keys = new SharedQuotaKeys(Base64.getDecoder().decode(SECRET));
+        SharedQuotaEvaluator evaluator = new SharedQuotaEvaluator(keys, new RedisSharedQuotaStore(redis));
+
+        long epoch;
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            SharedQuotaService service = new SharedQuotaService(store, new SharedQuotaRedisSink(evaluator));
+
+            epoch = (Long) service.publish(new SharedQuotaSpec(ref, 5, 1_000_000, 2, "gcra")).get("epoch");
+            assertTrue((Integer) service.project(50).get("applied") >= 1, "投影必须至少成功推进一行");
+            assertEquals(epoch, store.find(ref).orElseThrow().projectedEpoch(), "投影进度必须等于目标版本");
+        }
+
+        // 真正走一遍 Lua：burst=2 时只允许两次，其余必须被拒。
+        assertEquals(new QuotaDecision.Allowed(epoch), evaluator.decide(ref, "subject-a"));
+        assertInstanceOf(QuotaDecision.Allowed.class, evaluator.decide(ref, "subject-a"));
+        assertInstanceOf(QuotaDecision.Limited.class, evaluator.decide(ref, "subject-a"));
+        assertInstanceOf(QuotaDecision.Allowed.class, evaluator.decide(ref, "subject-b"),
+                "不同主体互不影响");
+    }
+
+    @Test
+    void reprojectionIsIdempotentAndReportsStale() throws Exception {
+        SharedQuotaRef ref = newRef("idempotent");
+        SharedQuotaKeys keys = new SharedQuotaKeys(Base64.getDecoder().decode(SECRET));
+        SharedQuotaEvaluator evaluator = new SharedQuotaEvaluator(keys, new RedisSharedQuotaStore(redis));
+
+        try (SqlSession session = factory.openSession(true)) {
+            SharedQuotaStore store = new SharedQuotaJdbcStore(session.getMapper(SharedQuotaMapper.class));
+            SharedQuotaService service = new SharedQuotaService(store, new SharedQuotaRedisSink(evaluator));
+            service.publish(new SharedQuotaSpec(ref, 5, 1_000_000, 2, "gcra"));
+            assertTrue((Integer) service.project(50).get("applied") >= 1);
+
+            // 人为把进度退回，再次投影应当拿到 STALE 而不是报错或重复计数。
+            SharedQuotaStore.Pending row = store.find(ref).orElseThrow();
+            try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+                 Statement statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE resilio.shared_quota SET projected_epoch = 0 WHERE id = '"
+                        + row.id() + "'");
+            }
+            assertTrue((Integer) service.project(50).get("stale") >= 1, "Redis 已是最新版本时必须判为 STALE");
+            assertEquals(row.epoch(), store.find(ref).orElseThrow().projectedEpoch());
+        }
+    }
+
+    private static SharedQuotaRef newRef(String label) {
+        return new SharedQuotaRef("it-" + RUN, "qa", label + "-" + UUID.randomUUID().toString().substring(0, 6));
+    }
+
+    private static SharedQuotaSpec spec(SharedQuotaRef ref, long permits) {
+        return new SharedQuotaSpec(ref, permits, 1_000_000, 3, "gcra");
+    }
+
+    private static SharedQuotaStore.Pending pendingFor(SharedQuotaStore store, SharedQuotaRef ref) {
+        for (SharedQuotaStore.Pending row : store.pending(200)) {
+            if (row.spec().ref().equals(ref)) return row;
+        }
+        throw new AssertionError("待投影列表中找不到 " + ref.displayName());
+    }
+
+    private static boolean pendingContains(SharedQuotaStore store, SharedQuotaRef ref) {
+        return store.pending(200).stream().anyMatch(row -> row.spec().ref().equals(ref));
+    }
+
+    private static boolean exists(Statement statement, String sql) throws Exception {
+        try (ResultSet result = statement.executeQuery(sql)) {
+            assertTrue(result.next(), "查询必须返回一行: " + sql);
+            return result.getBoolean(1);
+        }
+    }
+
+    /**
+     * 直接把迁移文本执行一遍，验证 DDL 在真实 PG 上可执行。
+     * 刻意不走 Flyway：本地库的迁移历史由既有 Job 维护，这里不该改动它。
+     */
+    private static void applySharedQuotaDdlIfAbsent() throws Exception {
+        try (Connection connection = DriverManager.getConnection(URL, USER, PASSWORD);
+             Statement statement = connection.createStatement()) {
+            if (exists(statement, "SELECT to_regclass('resilio.shared_quota') IS NOT NULL")) return;
+            for (String sql : migrationStatements()) {
+                statement.execute(sql);
+            }
+        }
+    }
+
+    private static List<String> migrationStatements() throws IOException {
+        try (InputStream in = SharedQuotaPostgresIT.class
+                .getResourceAsStream("/db/migration/V2__shared_quota.sql")) {
+            assertNotNull(in, "找不到迁移脚本");
+            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            List<String> statements = new ArrayList<>();
+            for (String chunk : text.split(";")) {
+                String sql = stripComments(chunk).trim();
+                if (!sql.isEmpty()) statements.add(sql);
+            }
+            return statements;
+        }
+    }
+
+    private static String stripComments(String chunk) {
+        StringBuilder kept = new StringBuilder();
+        for (String line : chunk.split("\n")) {
+            if (!line.trim().startsWith("--")) kept.append(line).append('\n');
+        }
+        return kept.toString();
+    }
+
+    private static String required(String name) {
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("缺少 " + name + "：本测试必须连真实 PG/Redis，不允许跳过");
+        }
+        return value;
+    }
+
+    private static LettuceConnectionFactory fromUri(String uri) {
+        URI parsed = URI.create(uri);
+        RedisStandaloneConfiguration standalone =
+                new RedisStandaloneConfiguration(parsed.getHost(), parsed.getPort());
+        return new LettuceConnectionFactory(standalone,
+                LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(2)).build());
+    }
+}

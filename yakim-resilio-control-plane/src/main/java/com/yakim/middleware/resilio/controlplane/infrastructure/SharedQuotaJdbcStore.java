@@ -44,7 +44,8 @@ public final class SharedQuotaJdbcStore implements SharedQuotaStore {
 
     @Override
     public Optional<Pending> find(SharedQuotaRef ref) {
-        return mapper.find(ref.environment(), ref.domain(), ref.quotaId()).map(SharedQuotaJdbcStore::toPending);
+        Map<String, Object> row = mapper.find(ref.environment(), ref.domain(), ref.quotaId());
+        return row == null ? Optional.empty() : Optional.of(toPending(row));
     }
 
     private static Pending toPending(Map<String, Object> row) {

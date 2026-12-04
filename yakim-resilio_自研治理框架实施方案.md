@@ -1138,15 +1138,28 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 
 ### 验收证据
 
-- 新增 5 项测试（epoch 由存储层分配而非调用方、非法参数不落存储、APPLIED/STALE 推进、
-  CONFLICT/UNAVAILABLE 不推进且记原因、无待投影行时空转）；全量 215 项 BUILD SUCCESS。
+- 新增 8 项真实验收 `SharedQuotaPostgresIT`（真实 PostgreSQL 16 + 真实 Redis 7.4，闸门 `python scripts/local-integration.py quota-gate`）：
+  迁移 DDL 与部分索引、同一配额 epoch 严格递增、16 线程并发发布不重号、参数取最新一次、
+  投影游标只前进不回退、失败不推进进度、重复投影判为 `STALE`、发布→投影→Lua 判定完整链路。
+- 新增 5 项单测（假 store 下的投影语义），全量 215 项 BUILD SUCCESS。
+
+### 真实闸门拓到的两个 bug（单测与假实现永远拓不到）
+
+1. **MyBatis 不能把 `Optional` 当作查询返回类型**：`Optional<Map<String,Object>>` 会让 MyBatis 尝试反射构造
+   `Optional` 而报 `InaccessibleObjectException`。改为返回可空 `Map`，由存储实现在边界处包 `Optional`。
+2. **两套 epoch 哨兵值不一致**：PG 用 `projected_epoch = 0` 表示「从未投影」，而 Redis 脚本要求
+   「键不存在」传 `-1`。直接把 `0` 传下去会被判成 `CONFLICT`，首次投影永远不成功。
+   修正：`SharedQuotaEvaluator.ABSENT_EPOCH = -1`，由 `SharedQuotaRedisSink` 在边界处转换。
+
+（另：`spring-boot:repackage` 会把模块 artifact 换成 fat jar，failsafe 必须显式指定 `classesDirectory`，
+否则连本模块的类都找不到。）
 
 ### 未尽事项
 
-- **SQL 未在真实 PG 上执行过**：本轮只验证了应用层语义，迁移脚本与 `ON CONFLICT ... RETURNING` 的实际行为待一次
-  真实 PG 验收（本地已有 PostgreSQL 16，可直接跑）。
+- **迁移未走 Flyway**：验收直接用迁移文本执行 DDL，避免改动本地库已有的迁移历史；
+  真实部署时仍由 Flyway 执行，首次部署需要盯一眼。
 - **无定时驱动**：投影需要调度器或运维触发；本批只给手动端点。
-- **尚未跑通完整闭环**：发布 → 投影 → SDK 请求 → Lua 判定这条链路没有端到端用例。
+- **WebFlux/Gateway 主体接线、降级指标未做**。
 
 ## 剩余工作规划（对应 787–790 中尚未完成部分）
 
@@ -1154,7 +1167,7 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 
 | 批次 | 范围 | 主要阻塞/风险 |
 |---|---|---|
-| 第九批（收尾） | 共享配额闭环验收：真实 PG 跑迁移与投影、定时驱动、WebFlux/Gateway 主体接线、降级指标、端到端用例 | 端到端需要三件套（PG/Redis/SDK）同时在位 |
+| 第九批（收尾） | WebFlux/Gateway 主体接线、降级指标、投影定时驱动、Flyway 迁移实跑 | 需求固定口径；可与第十批并行 |
 | 第十批 | 控制面正式安全与治理：OIDC 登录、RBAC、审批、SQL 审计导出、机器身份 | 需可用 OIDC issuer；本机只能用测试 IdP，不能声称为生产安全 |
 | 第十一批 | 管理台（8 类页面） | 工作量大；需与后端 API 同步交付，不能只交静态页 |
 | 第十二批 | 性能与长稳：jcstress/Lincheck、JMH、k6、24h 长稳、正式 Helm/HA | 需固定硬件与压测口径；24h 长稳无法在单次会话内完成 |

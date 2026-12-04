@@ -8,6 +8,8 @@ import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
  * 本类不做故障降级，降级由 {@link SharedQuotaGuard} 按规则声明的策略完成。
  */
 public final class SharedQuotaEvaluator {
+    /** 投影时表示「Redis 里还没有这条配置」。注意它与 PG 的「从未投影」哨兵值不是同一个数。 */
+    public static final long ABSENT_EPOCH = -1;
     private final SharedQuotaKeys keys;
     private final SharedQuotaStore store;
 
@@ -42,7 +44,7 @@ public final class SharedQuotaEvaluator {
     /**
      * 投影权威配置。只有 epoch 严格递增才可能写入，SDK 缓存无法覆盖更新的配置。
      *
-     * @param expectedEpoch 期望的现存 epoch；键不存在时传 {@code -1}
+     * @param expectedEpoch 期望的现存 epoch；键不存在时传 {@link #ABSENT_EPOCH}
      */
     public PublishOutcome publish(SharedQuotaRef ref, SharedQuotaConfig next, long expectedEpoch) {
         long code = store.project(keys.configKey(ref), expectedEpoch, next);

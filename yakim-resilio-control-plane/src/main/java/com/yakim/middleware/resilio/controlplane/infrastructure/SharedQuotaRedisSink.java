@@ -20,7 +20,7 @@ public final class SharedQuotaRedisSink implements SharedQuotaSink {
     @Override
     public Result apply(SharedQuotaSpec spec, long epoch, long expectedEpoch) {
         try {
-            return switch (evaluator.publish(spec.ref(), spec.toConfig(epoch), expectedEpoch)) {
+            return switch (evaluator.publish(spec.ref(), spec.toConfig(epoch), toRedisExpected(expectedEpoch))) {
                 case APPLIED -> Result.APPLIED;
                 case STALE -> Result.STALE;
                 case CONFLICT -> Result.CONFLICT;
@@ -29,5 +29,13 @@ public final class SharedQuotaRedisSink implements SharedQuotaSink {
             // 保持待投影状态，下一轮重试；绝不在投影失败时把进度写成功。
             return Result.UNAVAILABLE;
         }
+    }
+
+    /**
+     * 两套哨兵值必须在这里对齐：PG 用 {@code projected_epoch = 0} 表示「从未投影」，
+     * 而 Redis 脚本要求「键不存在」时传 {@code -1}。直接把 0 传下去会被判成 CONFLICT。
+     */
+    private static long toRedisExpected(long expectedEpoch) {
+        return expectedEpoch <= 0 ? SharedQuotaEvaluator.ABSENT_EPOCH : expectedEpoch;
     }
 }

@@ -85,4 +85,32 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <!-- 真实 PG/Redis 验收：缺环境变量即失败，不用替身顶替。 -->
+        <profile>
+            <id>local-integration</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>3.5.2</version>
+                        <configuration>
+                            <!-- repackage 会把模块 artifact 换成 fat jar（类在 BOOT-INF/classes），
+                                 不显式指定就会找不到本模块的类。 -->
+                            <classesDirectory>${project.build.outputDirectory}</classesDirectory>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -360,6 +360,38 @@ def redis_gate():
     print("真实 Redis 上的 Lua GCRA、epoch CAS、三种故障策略与并发原子性闸门全部通过。")
 
 
+def quota_gate():
+    """真实 PG + Redis 上的共享配额闸门：迁移 DDL、UPSERT 递增 epoch、投影与 Lua 判定。"""
+    preflight()
+    values = secret_values()
+    kube("apply", "-f", "-", data=REDIS_MANIFEST.encode())
+    load_images(("redis:7.4-alpine",), "images-redis")
+    kube("rollout", "status", "deployment/redis", "--timeout=180s", timeout=200)
+    environment = os.environ.copy()
+    environment.update({
+        "RESILIO_TEST_DB_URL": "jdbc:postgresql://127.0.0.1:15432/resilio",
+        "RESILIO_TEST_DB_USERNAME": "resilio_owner",
+        "RESILIO_TEST_DB_PASSWORD": values["db-password"],
+        "RESILIO_TEST_REDIS_URI": "redis://127.0.0.1:16379",
+        # 每次闸门用新密钥：主体桶与生产/上一轮完全隔离。
+        "RESILIO_TEST_SUBJECT_SECRET": base64.b64encode(secrets.token_bytes(32)).decode(),
+    })
+    mvn = shutil.which("mvn.cmd") or shutil.which("mvn")
+    if not mvn:
+        raise RuntimeError("Maven 不可用")
+    with forwarding("postgres-client", ["15432:5432"]), forwarding("redis", ["16379:6379"]):
+        result = subprocess.run([mvn, "-B", "-ntp", "-Pcontrol-plane,local-integration",
+                                 "-pl", "yakim-resilio-control-plane", "-am", "verify"],
+                                cwd=ROOT, env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=1500)
+        if result.returncode:
+            raise RuntimeError("共享配额 PG/Redis 验收失败，检查 yakim-resilio-control-plane/target/failsafe-reports")
+    report("quota-gate", {"migrationDdl": "passed", "epochMonotonic": "passed",
+                          "concurrentPublish": "passed", "projectionCursor": "passed",
+                          "luaEnforcement": "passed"})
+    print("真实 PostgreSQL + Redis 上的迁移 DDL、epoch 递增、投影游标与 Lua 判定闸门全部通过。")
+
+
 def put_resource(kind, name, content):
     existing = kube("get", kind.lower(), name, "--ignore-not-found", "-o", "json")
     metadata = {"name": name, "namespace": NAMESPACE, "labels": LABELS}
@@ -459,13 +491,13 @@ def deploy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
-                                          "deploy", "verify"))
+                                          "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
         subprocess.run([sys.executable, str(ROOT / "scripts/verify-local-integration.py")], check=True)
     else:
         {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
-         "redis-gate": redis_gate, "deploy": deploy}[args.action]()
+         "redis-gate": redis_gate, "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 
 if __name__ == "__main__":

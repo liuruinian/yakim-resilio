@@ -2,7 +2,6 @@ package com.yakim.middleware.resilio.controlplane.infrastructure;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -47,14 +46,15 @@ public interface SharedQuotaMapper {
             """)
     List<Map<String, Object>> pending(@Param("limit") int limit);
 
+    /** 返回 null 表示不存在：MyBatis 不能把 {@code Optional} 作为查询返回类型（会尝试反射构造 Optional）。 */
     @Select("""
             SELECT id, environment, domain, quota_id, permits, period_micros, burst, tag, epoch, projected_epoch
             FROM resilio.shared_quota
             WHERE environment = #{environment} AND domain = #{domain} AND quota_id = #{quotaId}
             """)
-    Optional<Map<String, Object>> find(@Param("environment") String environment,
-                                       @Param("domain") String domain,
-                                       @Param("quotaId") String quotaId);
+    Map<String, Object> find(@Param("environment") String environment,
+                             @Param("domain") String domain,
+                             @Param("quotaId") String quotaId);
 
     /** 只有仍然落后才推进，保证并发投影不会把进度写回退。 */
     @Update("""
