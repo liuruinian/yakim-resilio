@@ -36,6 +36,18 @@ public class SecurityConfiguration {
                 tokenHash -> store.session((String) tokenHash)), audit);
     }
 
+    /**
+     * 审批开关的自洽校验。刻意放在本配置里（不带 approval.enabled 条件），
+     * 否则「只开了 enforce-release」这种情况永远检查不到。
+     */
+    @Bean
+    public ApprovalRolloutCheck approvalRolloutCheck(
+            @Value("${resilio.approval.enabled:false}") boolean approvalEnabled,
+            @Value("${resilio.approval.enforce-release:false}") boolean enforceRelease) {
+        ApprovalRolloutCheck.validate(approvalEnabled, enforceRelease);
+        return new ApprovalRolloutCheck();
+    }
+
     @Bean
     @ConditionalOnProperty(prefix = "resilio.security", name = "enabled", havingValue = "true")
     public AdminAuthorizer oidcAdminAuthorizer(
