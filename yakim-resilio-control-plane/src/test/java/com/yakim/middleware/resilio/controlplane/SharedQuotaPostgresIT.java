@@ -10,8 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.controlplane.app.SharedQuotaService;
+import com.yakim.middleware.resilio.controlplane.domain.ApprovalState;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaSpec;
 import com.yakim.middleware.resilio.controlplane.domain.SharedQuotaStore;
+import com.yakim.middleware.resilio.controlplane.infrastructure.ApprovalMapper;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SecurityAuditMapper;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaJdbcStore;
 import com.yakim.middleware.resilio.controlplane.infrastructure.SharedQuotaMapper;
@@ -28,10 +30,12 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -78,12 +82,14 @@ class SharedQuotaPostgresIT {
     static void prepare() throws Exception {
         applyDdlIfAbsent("V2__shared_quota.sql", "resilio.shared_quota");
         applyDdlIfAbsent("V3__security_audit.sql", "resilio.security_audit");
+        applyDdlIfAbsent("V4__approval.sql", "resilio.approval");
         UnpooledDataSource dataSource =
                 new UnpooledDataSource("org.postgresql.Driver", URL, USER, PASSWORD);
         Configuration configuration = new Configuration(
                 new Environment("it", new JdbcTransactionFactory(), dataSource));
         configuration.addMapper(SharedQuotaMapper.class);
         configuration.addMapper(SecurityAuditMapper.class);
+        configuration.addMapper(ApprovalMapper.class);
         factory = new SqlSessionFactoryBuilder().build(configuration);
 
         redisFactory = fromUri(REDIS_URI);
@@ -100,6 +106,7 @@ class SharedQuotaPostgresIT {
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM resilio.shared_quota WHERE environment = 'it-" + RUN + "'");
             statement.executeUpdate("DELETE FROM resilio.security_audit WHERE actor LIKE 'it-" + RUN + "%'");
+            statement.executeUpdate("DELETE FROM resilio.approval WHERE requester LIKE 'it-" + RUN + "%'");
         }
         if (redisFactory != null) redisFactory.destroy();
     }
@@ -303,6 +310,51 @@ class SharedQuotaPostgresIT {
             assertTrue(exists(statement, "SELECT EXISTS (SELECT 1 FROM pg_indexes "
                     + "WHERE schemaname='resilio' AND indexname='security_audit_actor')"),
                     "排查「某主体连续被拒」依赖 actor 索引");
+        }
+    }
+
+    @Test
+    void approvalConditionalUpdateIsTheConcurrencyGuard() throws Exception {
+        UUID id = UUID.randomUUID();
+        String requester = "it-" + RUN + "-req";
+        String approver = "it-" + RUN + "-approver";
+        try (SqlSession session = factory.openSession(true)) {
+            ApprovalMapper mapper = session.getMapper(ApprovalMapper.class);
+            assertEquals(1, mapper.insert(id, "release:create", "app-" + RUN, "a".repeat(64),
+                    "例行发布", requester, Instant.now().plusSeconds(3600)));
+
+            assertEquals(1, mapper.decide(id, ApprovalState.APPROVED, approver, "同意", false, Instant.now()));
+            assertEquals(0, mapper.decide(id, ApprovalState.REJECTED, approver, "反悔", false, Instant.now()),
+                    "终态不可再变：第二个审批人必须拿不到行");
+
+            Map<String, Object> row = mapper.find(id);
+            assertNotNull(row);
+            assertEquals("APPROVED", row.get("state").toString());
+            assertNotNull(row.get("decided_at"), "决策时间必须写入");
+            assertEquals(Boolean.FALSE, row.get("self_approved"));
+        }
+    }
+
+    @Test
+    void approvedHashesOnlyMatchesApprovedRowsWithTheSameContent() throws Exception {
+        String requester = "it-" + RUN + "-req2";
+        String target = "app-" + RUN + "-2";
+        UUID approved = UUID.randomUUID();
+        UUID pending = UUID.randomUUID();
+        try (SqlSession session = factory.openSession(true)) {
+            ApprovalMapper mapper = session.getMapper(ApprovalMapper.class);
+            mapper.insert(approved, "release:create", target, "c".repeat(64), "发布 A", requester,
+                    Instant.now().plusSeconds(3600));
+            mapper.insert(pending, "release:create", target, "d".repeat(64), "发布 B", requester,
+                    Instant.now().plusSeconds(3600));
+            mapper.decide(approved, ApprovalState.APPROVED, "it-" + RUN + "-approver", "同意", false, Instant.now());
+
+            assertEquals(1, mapper.approvedHashes("release:create", target, "c".repeat(64)).size(),
+                    "已批准且内容一致才算命中");
+            assertTrue(mapper.approvedHashes("release:create", target, "d".repeat(64)).isEmpty(),
+                    "仍为 PENDING 的审批不能当作已批准");
+            assertTrue(mapper.approvedHashes("release:create", target, "e".repeat(64)).isEmpty(),
+                    "内容摘要不符就不能放行");
         }
     }
 

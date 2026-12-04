@@ -56,6 +56,17 @@ public final class ApprovalService {
         return request;
     }
 
+    /** 查询时也惰性过期：否则接口会一直显示一个早就该失效的 PENDING。 */
+    public java.util.Optional<ApprovalRequest> find(UUID id) {
+        java.util.Optional<ApprovalRequest> found = store.find(id);
+        if (found.isEmpty()) return java.util.Optional.empty();
+        ApprovalRequest current = found.get();
+        Instant now = clock.get();
+        if (!current.expiredAt(now)) return found;
+        store.decide(id, ApprovalState.EXPIRED, "system", "EXPIRED", false, now);
+        return store.find(id);
+    }
+
     public ApprovalRequest approve(UUID id, String approver, String note, String expectedPayloadHash) {
         return decide(id, approver, true, note, expectedPayloadHash);
     }
