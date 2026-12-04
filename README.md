@@ -41,7 +41,7 @@ mvn -B -ntp verify
 mvn -B -ntp -Pcontrol-plane verify
 ```
 
-现有 210 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 13、共享配额 28、控制面 8）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
+现有 215 项测试（SDK 77、协议 8、SDK 运行时 9、Spring MVC 29、WebFlux 10、Gateway 8、CircuitBreaker 20、starter 13、共享配额 28、控制面 13）覆盖 GCRA、熔断窗口与状态机、半开竞争及跨代占用、Lease
 至多一次完成、参数更新冲突/溢出回退、速率规则增删重排、多资源两阶段提交、v1/v2
 信封兼容、last-good 恢复、ACK 身份与目标校验、三种入站适配的准入生命周期，以及 CircuitBreaker 合约（fallback 不掩盖失败、失败计数、半开恢复、每订阅独立结算、单一 provider 冲突即启动失败）。本地
 Java 17.0.16、21.0.10 均已通过全部测试及控制面打包；CI 配置包含 Java 17/21 SDK 构建和 Java 17 控制面构建。
@@ -272,6 +272,26 @@ resilio:
 - 拒绝码区分：确知额度不足 `429 RATE_LIMITED`；权威不可用且策略关闭 `503 SHARED_QUOTA_UNAVAILABLE`；缺主体 `400 SUBJECT_MISSING`。
 - 自有拒绝（含共享配额超额）在 `afterCompletion` 里记为 `CANCELLED` 而非 `FAILURE`，不会把自己限流算成熔断失败。
 - `LOCAL_FALLBACK` 降级放行时**不会在响应中体现**，接入指标前不要把它当成已受保护。
+
+### 配额配置从哪里来
+
+控制面提供发布与投影两个动作（仅 `local-integration` profile，且需 `resilio.shared-quota.enabled=true`）：
+
+```bash
+# 发布：只落 PG，epoch 由存储层原子递增，调用方不能指定
+POST /api/v1/shared-quotas
+{"environment":"prod","domain":"login","quotaId":"sms-code",
+ "permits":5,"periodMicros":1000000,"burst":3,"tag":"gcra"}
+
+# 投影：把待生效配置写进 Redis（epoch CAS）
+POST /api/v1/shared-quotas/project?limit=50
+```
+
+- **发布与投影分开**：发布是短事务且可重放；绑在一起会出现「PG 已提交、Redis 写失败、调用方重试」的半可用状态。
+- **epoch 只能单调递增**：递增在单条 UPSERT 里完成（`epoch = q.epoch + 1`），不是先读再写。
+- **只有 APPLIED / STALE 推进 `projected_epoch`**：`CONFLICT`（Redis 版本比控制面认知更新，说明有人绕过控制面改过）与 `UNAVAILABLE` 一律保留待投影，下一轮重试。
+- **定时驱动未做**：投影需要调度器或运维触发，本批只给手动端点。
+- 参数校验复用 `SharedQuotaConfig`，确保「控制面允许发布的参数」与「Lua 能安全计算的参数」是同一套。
 
 真实 Redis 验收（K8s 内一次性部署 + 端口转发）：
 

@@ -1113,13 +1113,48 @@ K8s、未修改业务代码。所有性能数值都是待验证目标；本方�
 - **降级不可观测**：`LOCAL_FALLBACK` / `FAIL_OPEN` 放行时无指标、无响应头，接入指标前不要当成已受保护。
 - 端到端只有单测证据，尚未用真实 Redis 跑一次「请求 → 拦截器 → Lua」的完整链路。
 
+## 第九批（后半）：控制面发布 API 与 epoch 投影
+
+### 实现
+
+- `V2__shared_quota.sql`：`resilio.shared_quota` 表，含 `epoch`（目标版本）与 `projected_epoch`（Redis 已生效版本），
+  以及 `WHERE projected_epoch < epoch` 的部分索引。**刻意不复用 `resilio.outbox`**：那张表用 `release_id` 唯一外键强绑
+  `policy_release`，复用它必须给已有发布链路加判别列。
+- 领域：`SharedQuotaSpec`（参数校验直接复用 `SharedQuotaConfig`）、`SharedQuotaStore`、`SharedQuotaSink`。
+- 应用：`SharedQuotaService` 的 `publish`（只落 PG）与 `project`（逐行独立结算）。
+- 基础设施：`SharedQuotaMapper`（UPSERT 内递增 epoch）、`SharedQuotaJdbcStore`、`SharedQuotaRedisSink`、`SharedQuotaConfiguration`。
+- 适配：`SharedQuotaController` 提供 `POST /api/v1/shared-quotas`、`POST /api/v1/shared-quotas/project`、`GET /api/v1/shared-quotas/{env}/{domain}/{id}`。
+
+### 关键决策
+
+- **发布与投影拆成两个动作**：发布短事务且可重放；绑在一起会出现「PG 已提交、Redis 写失败、调用方重试」的半可用状态。
+- **epoch 在单条 UPSERT 内递增**（`epoch = q.epoch + 1`）：避免先读再写让两个并发发布拿到同一版本号。
+- **应用层不认识 Redis**：`SharedQuotaSink` 是领域端口，`SharedQuotaRedisSink` 才碰 Redis；
+  因此投影语义可以在没有 PG/Redis 的环境里单测。
+- **只有 APPLIED / STALE 推进进度**：`CONFLICT` 保留待投影并记原因（说明有人绕过控制面改过配置），
+  `UNAVAILABLE` 保留待投影下一轮重试；绝不把失败写成完成。
+- **默认关闭**：属性缺失即不装配，否则既有本地联调环境会因为「没有 Redis」而启动失败；
+  开启后缺 Redis 客户端或 HMAC 密钥一律启动失败。
+
+### 验收证据
+
+- 新增 5 项测试（epoch 由存储层分配而非调用方、非法参数不落存储、APPLIED/STALE 推进、
+  CONFLICT/UNAVAILABLE 不推进且记原因、无待投影行时空转）；全量 215 项 BUILD SUCCESS。
+
+### 未尽事项
+
+- **SQL 未在真实 PG 上执行过**：本轮只验证了应用层语义，迁移脚本与 `ON CONFLICT ... RETURNING` 的实际行为待一次
+  真实 PG 验收（本地已有 PostgreSQL 16，可直接跑）。
+- **无定时驱动**：投影需要调度器或运维触发；本批只给手动端点。
+- **尚未跑通完整闭环**：发布 → 投影 → SDK 请求 → Lua 判定这条链路没有端到端用例。
+
 ## 剩余工作规划（对应 787–790 中尚未完成部分）
 
 按依赖与可验证性排序；每批均要求可独立构建、可单独验收。
 
 | 批次 | 范围 | 主要阻塞/风险 |
 |---|---|---|
-| 第九批（后半） | 共享配额闭环：控制面发布 API、SQL 投影（epoch CAS）、WebFlux/Gateway 主体接线、降级指标、真实 Redis 端到端 | 需先定控制面配额归属与审批口径 |
+| 第九批（收尾） | 共享配额闭环验收：真实 PG 跑迁移与投影、定时驱动、WebFlux/Gateway 主体接线、降级指标、端到端用例 | 端到端需要三件套（PG/Redis/SDK）同时在位 |
 | 第十批 | 控制面正式安全与治理：OIDC 登录、RBAC、审批、SQL 审计导出、机器身份 | 需可用 OIDC issuer；本机只能用测试 IdP，不能声称为生产安全 |
 | 第十一批 | 管理台（8 类页面） | 工作量大；需与后端 API 同步交付，不能只交静态页 |
 | 第十二批 | 性能与长稳：jcstress/Lincheck、JMH、k6、24h 长稳、正式 Helm/HA | 需固定硬件与压测口径；24h 长稳无法在单次会话内完成 |
