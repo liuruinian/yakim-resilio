@@ -412,6 +412,9 @@ def runtime_secrets():
     # 审批人令牌：与服务主体不同的第二把钥匙，否则四眼原则永远无法走通正向路径。
     if "reviewer-token" not in values:
         values["reviewer-token"] = secrets.token_urlsafe(36)
+    # 共享配额的主体桶密钥：开启 shared-quota 后必需，缺失时启动直接因占位符解析失败而拒绝。
+    if "quota-subject-secret" not in values:
+        values["quota-subject-secret"] = base64.b64encode(secrets.token_bytes(32)).decode()
     if "signing-private-key" not in values and "signing-public-key" not in values:
         generated = run(["java", str(ROOT / "scripts/GenerateSigningKey.java")]).decode().splitlines()
         if len(generated) != 2:
@@ -426,9 +429,11 @@ def runtime_secrets():
         "RESILIO_DB_PASSWORD": values["db-app-password"], "RESILIO_ADMIN_TOKEN": values["admin-token"],
         "RESILIO_APP_TOKEN": values["app-token"], "RESILIO_NACOS_PASSWORD": values["nacos-publisher-password"],
         "RESILIO_SIGNING_PRIVATE_KEY": values["signing-private-key"], "RESILIO_SIGNING_PUBLIC_KEY": values["signing-public-key"],
-        "RESILIO_REVIEWER_TOKEN": values["reviewer-token"]}})
+        "RESILIO_REVIEWER_TOKEN": values["reviewer-token"],
+        "RESILIO_SHARED_QUOTA_SUBJECT_SECRET": values["quota-subject-secret"]}})
     put_resource("Secret", "resilio-sdk-secrets", {"type": "Opaque", "stringData": {
         "RESILIO_APP_TOKEN": values["app-token"], "RESILIO_NACOS_PASSWORD": values["nacos-reader-password"],
+        "RESILIO_SHARED_QUOTA_SUBJECT_SECRET": values["quota-subject-secret"],
         "RESILIO_SIGNING_PUBLIC_KEY": values["signing-public-key"]}})
 
 

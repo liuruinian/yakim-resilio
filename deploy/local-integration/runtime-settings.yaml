@@ -28,3 +28,5 @@ data:
   RESILIO_APPROVAL_ENABLED: "true"
   # 仅 enabled 不拦发布：必须同时打开 enforce-release，否则发版会直接成功（已实测）。
   RESILIO_APPROVAL_ENFORCE_RELEASE: "true"
+  # 开放共享配额：发布只写 PG 并递增 epoch，投影才真正抵达 Redis。
+  RESILIO_SHARED_QUOTA_ENABLED: "true"

@@ -53,6 +53,11 @@ const stateFilter = ref<string>('PENDING')
 const releases = ref<ReleaseRow[]>([])
 const approvals = ref<ApprovalRow[]>([])
 const quotas = ref<QuotaRow[]>([])
+
+// 配额编辑：发布只改 PG 并递增 epoch，投影才到 Redis，所以是两个按钮。
+const quotaForm = ref({ environment: 'local', domain: 'integration', quotaId: 'demo.quota',
+  permits: 10, periodMicros: 1000000, burst: 10, tag: '' })
+const quotaBusy = ref(false)
 const loading = ref(false)
 const failure = ref<string | null>(null)
 const notice = ref<string | null>(null)
@@ -197,6 +202,40 @@ async function publish() {
   }
 }
 
+async function saveQuota() {
+  failure.value = null
+  notice.value = null
+  quotaBusy.value = true
+  try {
+    await session.call('/console/api/shared-quotas', {
+      method: 'POST',
+      body: JSON.stringify(quotaForm.value)
+    })
+    notice.value = '已保存到 PG（epoch 已递增）。要真正影响判定，还需点「立即投影」。'
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  } finally {
+    quotaBusy.value = false
+  }
+}
+
+async function projectQuotas() {
+  failure.value = null
+  notice.value = null
+  quotaBusy.value = true
+  try {
+    const result = await session.call<{ projected?: number; stale?: number }>(
+      '/console/api/shared-quotas/project?limit=50', { method: 'POST' })
+    notice.value = `投影完成：projected=${result.projected ?? 0} stale=${result.stale ?? 0}`
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  } finally {
+    quotaBusy.value = false
+  }
+}
+
 async function decide(row: ApprovalRow, approve: boolean) {
   failure.value = null
   notice.value = null
@@ -335,6 +374,22 @@ async function decide(row: ApprovalRow, approve: boolean) {
       </section>
 
       <section v-if="tab === 'quotas'">
+        <div v-if="session.can('quota:write')" class="composer">
+          <p class="hint">保存只写 PG 并递增 epoch；点「立即投影」才写入 Redis 并影响判定。</p>
+          <div class="grid">
+            <input v-model="quotaForm.environment" placeholder="environment" />
+            <input v-model="quotaForm.domain" placeholder="domain" />
+            <input v-model="quotaForm.quotaId" placeholder="quotaId" />
+            <input v-model.number="quotaForm.permits" type="number" placeholder="permits" />
+            <input v-model.number="quotaForm.periodMicros" type="number" placeholder="periodMicros" />
+            <input v-model.number="quotaForm.burst" type="number" placeholder="burst" />
+            <input v-model="quotaForm.tag" placeholder="tag" />
+          </div>
+          <div class="bar">
+            <button :disabled="quotaBusy" @click="saveQuota">保存配额</button>
+            <button :disabled="quotaBusy" @click="projectQuotas">立即投影</button>
+          </div>
+        </div>
         <table>
           <thead>
             <tr>
@@ -390,6 +445,8 @@ header {
 .filters { margin-bottom: 10px; }
 
 .composer { display: grid; gap: 8px; margin-bottom: 18px; }
+
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 
 textarea {
   font-family: "Cascadia Mono", Consolas, monospace;
