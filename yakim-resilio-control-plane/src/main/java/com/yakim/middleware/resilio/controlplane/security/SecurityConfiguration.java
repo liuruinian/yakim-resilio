@@ -29,6 +29,26 @@ import org.springframework.context.annotation.Profile;
 @Profile("local-integration")
 public class SecurityConfiguration {
 
+    /**
+     * 授权表本身必须是独立 bean：管理台会话（无论 security 是否开启）也要用它。
+     * 之前它只在 OIDC 分支里被 new 出来，默认配置下管理台一开就因找不到 bean 启动失败。
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public RbacPolicy rbacPolicy(
+            @Value("${resilio.security.actions:release:write}") String actions,
+            @Value("${resilio.security.roles:resilio-admin}") String roles) {
+        Set<String> allowedRoles = Arrays.stream(roles.split(","))
+                .map(String::trim).filter(role -> !role.isEmpty()).collect(Collectors.toSet());
+        if (allowedRoles.isEmpty()) throw new IllegalStateException("resilio.security.roles 不能为空");
+        Map<String, Set<String>> table = new LinkedHashMap<>();
+        for (String action : actions.split(",")) {
+            if (!action.isBlank()) table.put(action.trim(), allowedRoles);
+        }
+        if (table.isEmpty()) throw new IllegalStateException("resilio.security.actions 不能为空");
+        return RbacPolicy.of(table);
+    }
+
     @Bean
     @ConditionalOnProperty(prefix = "resilio.security", name = "enabled", havingValue = "false", matchIfMissing = true)
     public AdminAuthorizer staticAdminAuthorizer(LocalIntegration settings, ReleaseStore store, AuditStore audit) {
@@ -54,22 +74,12 @@ public class SecurityConfiguration {
             @Value("${resilio.security.issuer}") String issuer,
             @Value("${resilio.security.audience}") String audience,
             @Value("${resilio.security.jwks-uri}") String jwksUri,
-            @Value("${resilio.security.actions:release:write}") String actions,
-            @Value("${resilio.security.roles:resilio-admin}") String roles,
+            RbacPolicy policy,
             AuditStore audit) {
         JwksSource source = new HttpJwksSource(URI.create(jwksUri));
         // 5 分钟刷新一次 JWKS：既能让轮换生效，又不会让每个请求都去请求 IdP。
         var provider = new CachingJwksProvider(source, Duration.ofMinutes(5), Instant::now);
         JwtVerifier verifier = new JwtVerifier(issuer, audience, Duration.ofSeconds(30), provider);
-        Set<String> allowedRoles = Arrays.stream(roles.split(","))
-                .map(String::trim).filter(role -> !role.isEmpty()).collect(Collectors.toSet());
-        if (allowedRoles.isEmpty()) throw new IllegalStateException("resilio.security.roles 不能为空");
-        // 逐个操作授权：没列进来的操作会被 RbacPolicy 默认拒绕，而不是随主权限一起放行。
-        Map<String, Set<String>> table = new LinkedHashMap<>();
-        for (String action : actions.split(",")) {
-            if (!action.isBlank()) table.put(action.trim(), allowedRoles);
-        }
-        if (table.isEmpty()) throw new IllegalStateException("resilio.security.actions 不能为空");
-        return new AuditingAdminAuthorizer(new OidcAuthorizer(verifier, RbacPolicy.of(table)), audit);
+        return new AuditingAdminAuthorizer(new OidcAuthorizer(verifier, policy), audit);
     }
 }
