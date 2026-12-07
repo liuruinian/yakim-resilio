@@ -34,4 +34,22 @@ public final class RbacPolicy {
     public Set<String> actions() {
         return actionRoles.keySet();
     }
+
+    /**
+     * 反查：给定角色能执行哪些操作。
+     * 管理台下拉菜单与后端校验共用这份结果，避免「页面显示了但后端不认」。
+     */
+    public Set<String> actionsFor(Set<String> roles) {
+        if (roles == null || roles.isEmpty()) return Set.of();
+        Set<String> allowed = new java.util.LinkedHashSet<>();
+        for (Map.Entry<String, Set<String>> entry : actionRoles.entrySet()) {
+            for (String role : roles) {
+                if (entry.getValue().contains(role)) {
+                    allowed.add(entry.getKey());
+                    break;
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableSet(allowed);
+    }
 }

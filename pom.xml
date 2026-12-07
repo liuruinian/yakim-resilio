@@ -23,6 +23,7 @@
         <spring-cloud.version>2025.0.0</spring-cloud.version>
         <mybatis.version>3.0.5</mybatis.version>
         <nacos.version>3.2.4</nacos.version>
+        <sa-token.version>1.39.0</sa-token.version>
         <jackson.version>2.21.4</jackson.version>
         <spring-framework.version>6.2.19</spring-framework.version>
         <jakarta-servlet.version>6.0.0</jakarta-servlet.version>
