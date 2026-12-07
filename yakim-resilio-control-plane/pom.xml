@@ -39,6 +39,14 @@
             <artifactId>sa-token-spring-boot3-starter</artifactId>
             <version>${sa-token.version}</version>
         </dependency>
+        <!-- 多副本会话共享：默认内存 DAO 会让负载均衡下随机掉登录。
+             引入后 SaTokenDao 自动切到 Spring Data Redis（即 quota-redis），
+             两个副本读写同一份会话。 -->
+        <dependency>
+            <groupId>cn.dev33</groupId>
+            <artifactId>sa-token-redis</artifactId>
+            <version>${sa-token.version}</version>
+        </dependency>
         <dependency>
             <groupId>com.alibaba.nacos</groupId>
             <artifactId>nacos-client</artifactId>
