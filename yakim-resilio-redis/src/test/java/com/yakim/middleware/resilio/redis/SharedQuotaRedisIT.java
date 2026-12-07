@@ -182,11 +182,7 @@ class SharedQuotaRedisIT {
     @Test
     void unreachableRedisDegradesByPolicyInsteadOfHanging() {
         // 指向一个必然拒绝连接的端口，验证故障策略而不是网络行为。
-        LettuceConnectionFactory dead = new LettuceConnectionFactory(
-                new RedisStandaloneConfiguration("127.0.0.1", 6399),
-                LettuceClientConfiguration.builder().commandTimeout(Duration.ofMillis(300)).build());
-        dead.afterPropertiesSet();
-        dead.start();
+        LettuceConnectionFactory dead = deadFactory();
         try {
             var store = new RedisSharedQuotaStore(new StringRedisTemplate(dead));
             var evaluator = new SharedQuotaEvaluator(KEYS, store);
@@ -205,6 +201,55 @@ class SharedQuotaRedisIT {
         } finally {
             dead.destroy();
         }
+    }
+
+    /**
+     * 真实故障下的可观测性：权威连接被拒（非 mock）时，降级放行必须发出事件，
+     * 拒绝与保底限流不发。这是「降级静默失控」问题的端到端证据。
+     */
+    @Test
+    void unreachableRedisFiresDegradedEventsOnlyOnDegradedAdmission() {
+        LettuceConnectionFactory dead = deadFactory();
+        try {
+            var evaluator = new SharedQuotaEvaluator(KEYS, new RedisSharedQuotaStore(new StringRedisTemplate(dead)));
+            SharedQuotaRef ref = freshRef();
+            List<String> fired = java.util.Collections.synchronizedList(new ArrayList<>());
+            com.yakim.middleware.resilio.adapter.quota.SharedQuotaEvents events =
+                    (r, policy) -> fired.add(policy.name());
+
+            var open = new RuleBasedSharedQuotaGate(evaluator, KEYS, null, events);
+            var ruleOpen = new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(
+                    ref, QuotaFailurePolicy.FAIL_OPEN);
+            assertInstanceOf(QuotaDecision.Degraded.class, open.decide(ruleOpen, "alice"));
+            assertEquals(List.of("FAIL_OPEN"), fired);
+
+            // FAIL_CLOSED 拒绝：响应里有 503 信号，不发事件。
+            var closedGate = new RuleBasedSharedQuotaGate(evaluator, KEYS, null, events);
+            var ruleClosed = new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(
+                    ref, QuotaFailurePolicy.FAIL_CLOSED);
+            assertInstanceOf(QuotaDecision.Rejected.class, closedGate.decide(ruleClosed, "alice"));
+            assertEquals(1, fired.size(), "FAIL_CLOSED 拒绝不能发降级事件");
+
+            // LOCAL_FALLBACK：第一次降级放行发事件，第二次保底额度用尽变 LIMITED 不发。
+            var fallbackGate = new RuleBasedSharedQuotaGate(evaluator, KEYS,
+                    r -> new com.yakim.middleware.resilio.core.RateLimit(1, Duration.ofSeconds(1), 1), events);
+            var ruleFallback = new com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule(
+                    ref, QuotaFailurePolicy.LOCAL_FALLBACK);
+            assertInstanceOf(QuotaDecision.Degraded.class, fallbackGate.decide(ruleFallback, "alice"));
+            assertInstanceOf(QuotaDecision.Limited.class, fallbackGate.decide(ruleFallback, "alice"));
+            assertEquals(List.of("FAIL_OPEN", "LOCAL_FALLBACK"), fired);
+        } finally {
+            dead.destroy();
+        }
+    }
+
+    private static LettuceConnectionFactory deadFactory() {
+        LettuceConnectionFactory dead = new LettuceConnectionFactory(
+                new RedisStandaloneConfiguration("127.0.0.1", 6399),
+                LettuceClientConfiguration.builder().commandTimeout(Duration.ofMillis(300)).build());
+        dead.afterPropertiesSet();
+        dead.start();
+        return dead;
     }
 
     @Test
