@@ -34,6 +34,25 @@ public class LocalReleaseController {
         return RuleCodec.read(RuleCodec.utf8(request.getInputStream().readNBytes(RuleCodec.MAX_BYTES + 1)), type);
     }
 
+    /**
+     * 发布命令的内容哈希（含回滚）。验收与自动化脚本需要它和发布端同一个口径来算审批哈希，
+     * 自己另写一份序列化必然漂移。带 {@code sourceId} 时按回滚公式计算。
+     */
+    @PostMapping("/api/v1/releases/command-hash")
+    public Map<String, Object> commandHash(HttpServletRequest request,
+                                           @RequestParam(value = "sourceId", required = false) String sourceId)
+            throws IOException {
+        machines.admin(auth(request));
+        if (sourceId == null || sourceId.isBlank()) {
+            PublicationService.Create command = body(request, PublicationService.Create.class);
+            return Map.of("action", PublicationService.ACTION_CREATE,
+                    "commandHash", RuleCodec.sha256(RuleCodec.write(command)));
+        }
+        PublicationService.Rollback command = body(request, PublicationService.Rollback.class);
+        return Map.of("action", PublicationService.ACTION_ROLLBACK,
+                "commandHash", RuleCodec.sha256(sourceId + "\n" + RuleCodec.write(command)));
+    }
+
     @PostMapping("/api/v1/releases/create")
     public ResponseEntity<?> create(HttpServletRequest request) throws IOException {
         machines.admin(auth(request));

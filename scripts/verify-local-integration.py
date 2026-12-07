@@ -54,6 +54,28 @@ def admin(path, method="GET", body=None, key=None, expected=(200, 202)):
     return request(path, method, body, VALUES["admin-token"], key, expected=expected)[1]
 
 
+def reviewer(path, method="GET", body=None, key=None, expected=(200, 202)):
+    return request(path, method, body, VALUES["reviewer-token"], key, expected=expected)[1]
+
+
+def approve_command(body, action="release:create", source_id=None):
+    """发布强制前置后的验收前提：先算发布端口径的内容哈希，再由服务主体提交、
+    审批人主体批准。验收不绕过四眼，而是把它也纳入被验证的流程。"""
+    path = "/api/v1/releases/command-hash"
+    if source_id:
+        path += "?sourceId=" + source_id
+    hashed = admin(path, "POST", body, expected=(200,))["commandHash"]
+    approval = admin("/api/v1/approvals", "POST", {
+        "action": action, "targetRef": APP,
+        "reason": body.get("reason") or "验收审批", "payloadHash": hashed})
+    reviewer("/api/v1/approvals/" + approval["id"] + "/decide", "POST",
+             {"approve": True, "note": "验收第二主体批准", "payloadHash": hashed})
+
+
+def approve_rollback(source_id, body):
+    approve_command(body, action="release:rollback", source_id=source_id)
+
+
 def until(check, label, timeout=100):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -77,8 +99,9 @@ def command(expected, policy=None, reason="真实联调发布"):
     return {"scope": SCOPE, "expectedRevision": expected, "policy": policy or document(), "reason": reason}
 
 
-def publish(body):
-    return admin("/api/v1/releases/create", "POST", body, key="it-" + uuid.uuid4().hex)
+def publish(body, key=None):
+    approve_command(body)
+    return admin("/api/v1/releases/create", "POST", body, key or "it-" + uuid.uuid4().hex)
 
 
 def applied(release):
@@ -179,24 +202,30 @@ def happy_path():
         policy["policies"][0]["maxConcurrentCalls"] = 6
         body = command(before, policy)
         key = "it-" + uuid.uuid4().hex
-        created = admin("/api/v1/releases/create", "POST", body, key)
-        duplicate = admin("/api/v1/releases/create", "POST", body, key)
+        created = publish(body, key)
+        duplicate = publish(body, key)
         assert duplicate["id"] == created["id"]
         conflict = copy.deepcopy(body)
         conflict["reason"] = "同键不同内容"
+        # 同键不同内容要在幂等检查处判 409；而审批闸门在更前面，所以也得先为它批一笔。
+        approve_command(conflict)
         admin("/api/v1/releases/create", "POST", conflict, key, expected=(409,))
         confirmed = until(lambda: applied(created), "真实发布和双 ACK")
         record("真实 PG→Nacos→双 SDK→ACK、幂等及管理鉴权", confirmed)
         revision = created["revision"]
         bodies = [command(revision, reason="竞争发布 A"), command(revision, reason="竞争发布 B")]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            # 两笔竞争发布都必须先有各自的审批，否则闸门 403 会抢占并发用例本身。
+            list(pool.map(approve_command, bodies))
             results = list(pool.map(lambda b: request("/api/v1/releases/create", "POST", b,
                                 VALUES["admin-token"], "it-" + uuid.uuid4().hex, expected=(202, 409)), bodies))
         assert sorted(status for status, _ in results) == [202, 409]
         winner = next(body for status, body in results if status == 202)
         until(lambda: applied(winner), "竞争发布的唯一胜者应用")
+        rollback_body = {"scope": SCOPE, "expectedRevision": winner["revision"], "reason": "真实高版本回滚"}
+        approve_rollback(created["id"], rollback_body)
         rolled = admin(f"/api/v1/releases/{created['id']}/rollback", "POST",
-                       {"scope": SCOPE, "expectedRevision": winner["revision"], "reason": "真实高版本回滚"}, "it-" + uuid.uuid4().hex)
+                       rollback_body, "it-" + uuid.uuid4().hex)
         assert rolled["revision"] > winner["revision"]
         until(lambda: applied(rolled), "高版本回滚")
         record("并发 expectedRevision 唯一胜者与更高 revision 回滚", rolled)
@@ -211,6 +240,7 @@ def transaction_and_lease():
             ops.pg_sql(f"ALTER TABLE resilio.outbox ADD CONSTRAINT resilio_acceptance_failure CHECK(revision<>{expected_next}) NOT VALID;")
             count = ops.pg_sql("SELECT count(*) FROM resilio.policy_release;")
             try:
+                approve_command(command(revision))
                 admin("/api/v1/releases/create", "POST", command(revision), "it-" + uuid.uuid4().hex, expected=(503,))
                 assert current_revision() == revision
                 assert ops.pg_sql("SELECT count(*) FROM resilio.policy_release;") == count
@@ -258,7 +288,10 @@ def tamper_and_ordering():
             variants.append((signature, "INVALID_SIGNATURE"))
             wrong_scope = copy.deepcopy(current); wrong_scope["scope"]["application"] = "another-app"
             variants.append((wrong_scope, "SCOPE_MISMATCH"))
-            schema = copy.deepcopy(current); schema["schemaVersion"] = 2
+            # 不能写 2：多资源批次落地后 CURRENT_SCHEMA 已升为 2，verify 接受 1 和 2，
+            # 写 2 等于不篡改，用例会永远等不到 UNSUPPORTED_SCHEMA。写一个明确不支持的版本号，
+            # 且 schemaVersion 检查发生在签名校验之前，所以无需重签。
+            schema = copy.deepcopy(current); schema["schemaVersion"] = 99
             variants.append((schema, "UNSUPPORTED_SCHEMA"))
             capabilities = copy.deepcopy(current); capabilities["minCapabilities"] = ["redis.shared.v1"]
             variants.append((capabilities, "UNSUPPORTED_CAPABILITY"))
