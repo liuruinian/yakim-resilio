@@ -34,3 +34,7 @@ data:
   # 共用会把投影配置冲掉或造成 CONFLICT（已实测）。
   SPRING_DATA_REDIS_HOST: quota-redis
   SPRING_DATA_REDIS_PORT: "6379"
+  # 定时投影：保存配额后不必再手动点「立即投影」，固定间隔自动追上。
+  # 多副本并发投影由 Lua 的 epoch CAS 兜底，只是噪音不是错误。
+  RESILIO_SHARED_QUOTA_PROJECTION_ENABLED: "true"
+  RESILIO_SHARED_QUOTA_PROJECTION_FIXED_DELAY: 15s
