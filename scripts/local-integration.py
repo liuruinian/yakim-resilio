@@ -457,7 +457,14 @@ def apply_job(file, image, build_id):
         if job.get("status", {}).get("succeeded", 0) > 0:
             return
         if job.get("status", {}).get("failed", 0) > 0:
-            raise RuntimeError(f"Job 失败: {name}；保留现场，未继续部署")
+            # 同名 Job 失败后 kubectl apply 是空操作，不会重跑；不删掉就会把一次瞬时失败
+            # 永久固化成「每次 deploy 都失败」，而且错误只说“保留现场”。
+            try:
+                tail = kube("logs", "job/" + name, "--tail=40").decode("utf-8", "replace")
+            except Exception:
+                tail = "（日志不可读）"
+            kube("delete", "job", name, "--ignore-not-found")
+            raise RuntimeError(f"Job 失败: {name}；已删除以便重试。最后日志：\n" + tail[-2000:])
         time.sleep(2)
     raise RuntimeError(f"Job 等待超时: {name}")
 
@@ -468,6 +475,11 @@ def deploy():
     if not gate.exists() or json.loads(gate.read_text(encoding="utf-8")).get("restartPersistence") != "passed":
         raise RuntimeError("必须先通过真实中间件闸门")
     runtime_secrets()
+    # 控制面投影需要 Redis。本批 Redis 不随 kustomize 清单部署（它原本只在门禁里临时创建），
+    # 所以这里显式保证它存在，否则配额投影会稳定报 UNAVAILABLE。
+    kube("apply", "-f", "-", data=REDIS_MANIFEST.encode())
+    load_images(("redis:7.4-alpine",), "images-redis")
+    kube("rollout", "status", "deployment/redis", "--timeout=180s", timeout=200)
     images = {}
     for module in ("yakim-resilio-control-plane", "yakim-resilio-example-local"):
         jar = ROOT / module / "target" / f"{module}-0.1.0-SNAPSHOT.jar"
@@ -497,6 +509,10 @@ def deploy():
     for module, image in images.items():
         rendered = rendered.replace(module + ":local", image)
     kube("apply", "-f", "-", data=rendered.encode())
+    # 只改运行时配置（ConfigMap）时 Pod 不会自动重建，env 仍是旧值。
+    # 不显式重启就会出现「配置改了、服务没改」这种最难查的差异，所以 deploy 总是重启。
+    kube("rollout", "restart", "deployment/control-plane")
+    kube("rollout", "restart", "statefulset/sdk-example")
     kube("rollout", "status", "deployment/control-plane", "--timeout=300s", timeout=330)
     kube("rollout", "status", "statefulset/sdk-example", "--timeout=300s", timeout=330)
     report("deployment", {"images": images, "namespace": NAMESPACE, "controlPlaneReplicas": 2, "sdkReplicas": 2})
