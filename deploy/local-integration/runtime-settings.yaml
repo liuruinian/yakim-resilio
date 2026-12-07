@@ -30,6 +30,7 @@ data:
   RESILIO_APPROVAL_ENFORCE_RELEASE: "true"
   # 开放共享配额：发布只写 PG 并递增 epoch，投影才真正抵达 Redis。
   RESILIO_SHARED_QUOTA_ENABLED: "true"
-  # 投影目标。不写就是 localhost:6379，在集群里必然连不上，表现为投影 UNAVAILABLE。
-  SPRING_DATA_REDIS_HOST: redis
+  # 投影目标。用独立的 quota-redis：门禁用的 redis 会被重启且无持久化，
+  # 共用会把投影配置冲掉或造成 CONFLICT（已实测）。
+  SPRING_DATA_REDIS_HOST: quota-redis
   SPRING_DATA_REDIS_PORT: "6379"

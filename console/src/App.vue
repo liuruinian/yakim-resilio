@@ -56,7 +56,7 @@ const quotas = ref<QuotaRow[]>([])
 
 // 配额编辑：发布只改 PG 并递增 epoch，投影才到 Redis，所以是两个按钮。
 const quotaForm = ref({ environment: 'local', domain: 'integration', quotaId: 'demo.quota',
-  permits: 10, periodMicros: 1000000, burst: 10, tag: '' })
+  permits: 10, periodMicros: 1000000, burst: 10, tag: 'gcra-v1' })
 const quotaBusy = ref(false)
 const loading = ref(false)
 const failure = ref<string | null>(null)

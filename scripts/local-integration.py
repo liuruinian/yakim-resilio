@@ -475,11 +475,13 @@ def deploy():
     if not gate.exists() or json.loads(gate.read_text(encoding="utf-8")).get("restartPersistence") != "passed":
         raise RuntimeError("必须先通过真实中间件闸门")
     runtime_secrets()
-    # 控制面投影需要 Redis。本批 Redis 不随 kustomize 清单部署（它原本只在门禁里临时创建），
-    # 所以这里显式保证它存在，否则配额投影会稳定报 UNAVAILABLE。
-    kube("apply", "-f", "-", data=REDIS_MANIFEST.encode())
+    # 控制面投影用独立的 quota-redis：门禁的 redis 会被 redis-gate 重启且不留持久化，
+    # 共用同一实例会让门禁测试数据与应用投影配置互相污染（已实测投影 CONFLICT）。
+    quota_redis = (REDIS_MANIFEST.replace("name: redis", "name: quota-redis")
+                   .replace("app: redis", "app: quota-redis"))
+    kube("apply", "-f", "-", data=quota_redis.encode())
     load_images(("redis:7.4-alpine",), "images-redis")
-    kube("rollout", "status", "deployment/redis", "--timeout=180s", timeout=200)
+    kube("rollout", "status", "deployment/quota-redis", "--timeout=180s", timeout=200)
     images = {}
     for module in ("yakim-resilio-control-plane", "yakim-resilio-example-local"):
         jar = ROOT / module / "target" / f"{module}-0.1.0-SNAPSHOT.jar"
