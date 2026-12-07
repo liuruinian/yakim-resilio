@@ -2,6 +2,7 @@ package com.yakim.middleware.resilio.redis;
 
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
 import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaEvents;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.core.GcraLimiter;
 import com.yakim.middleware.resilio.core.NanoClock;
@@ -24,26 +25,35 @@ public final class SharedQuotaFailureHandler {
     private final Function<SharedQuotaRef, RateLimit> fallbackRates;
     private final NanoClock clock;
     private final int fallbackCapacity;
+    private final SharedQuotaEvents events;
     private final ConcurrentHashMap<String, GcraLimiter> fallbackLimiters = new ConcurrentHashMap<>();
-
+    
     public SharedQuotaFailureHandler(SharedQuotaKeys keys, QuotaFailurePolicy policy,
                                      Function<SharedQuotaRef, RateLimit> fallbackRates) {
-        this(keys, policy, fallbackRates, NanoClock.system(), DEFAULT_FALLBACK_CAPACITY);
+        this(keys, policy, fallbackRates, NanoClock.system(), DEFAULT_FALLBACK_CAPACITY, SharedQuotaEvents.none());
     }
-
+    
+    public SharedQuotaFailureHandler(SharedQuotaKeys keys, QuotaFailurePolicy policy,
+                                     Function<SharedQuotaRef, RateLimit> fallbackRates,
+                                     SharedQuotaEvents events) {
+        this(keys, policy, fallbackRates, NanoClock.system(), DEFAULT_FALLBACK_CAPACITY, events);
+    }
+    
     SharedQuotaFailureHandler(SharedQuotaKeys keys, QuotaFailurePolicy policy,
                               Function<SharedQuotaRef, RateLimit> fallbackRates,
-                              NanoClock clock, int fallbackCapacity) {
+                              NanoClock clock, int fallbackCapacity, SharedQuotaEvents events) {
         if (policy == null) throw new IllegalArgumentException("必须显式选择故障策略");
         if (policy == QuotaFailurePolicy.LOCAL_FALLBACK && fallbackRates == null) {
             throw new IllegalArgumentException("LOCAL_FALLBACK 必须配置独立的每实例保底速率");
         }
-        if (fallbackCapacity <= 0) throw new IllegalArgumentException("保底条目上限必须为正值");
+        if (fallbackCapacity <= 0) throw new IllegalArgumentException("保底账目上限必须为正数");
+        if (events == null) throw new IllegalArgumentException("events 不能为 null，用 SharedQuotaEvents.none()");
         this.keys = keys;
         this.policy = policy;
         this.fallbackRates = fallbackRates;
         this.clock = clock;
         this.fallbackCapacity = fallbackCapacity;
+        this.events = events;
     }
 
     public QuotaFailurePolicy policy() {
@@ -56,13 +66,19 @@ public final class SharedQuotaFailureHandler {
     }
 
     public QuotaDecision handle(SharedQuotaRef ref, String subject, Throwable cause) {
-        String reason = cause instanceof SharedQuotaUnavailableException
-                ? cause.getMessage() : cause.getClass().getSimpleName();
-        return switch (policy) {
+        String reason = cause instanceof SharedQuotaUnavailableException        
+                ? cause.getMessage() : cause.getClass().getSimpleName();        
+        QuotaDecision decision = switch (policy) {
             case FAIL_CLOSED -> new QuotaDecision.Rejected("SHARED_QUOTA_UNAVAILABLE");
             case FAIL_OPEN -> new QuotaDecision.Degraded("FAIL_OPEN:" + reason);
             case LOCAL_FALLBACK -> localFallback(ref, subject, reason);
         };
+        // 只有「降级放行」需要事件：拒绝和 LIMITED 在响应里本来就有信号，
+        // 降级放行与正常放行完全同构，没有事件就等于静默失控。
+        if (decision instanceof QuotaDecision.Degraded) {
+            events.degraded(ref, policy);
+        }
+        return decision;
     }
 
     private QuotaDecision localFallback(SharedQuotaRef ref, String subject, String reason) {

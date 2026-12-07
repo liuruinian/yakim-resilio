@@ -1,5 +1,6 @@
 package com.yakim.middleware.resilio.spring.boot;
 
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaEvents;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaGate;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRuleSource;
 import com.yakim.middleware.resilio.redis.RedisSharedQuotaStore;
@@ -10,7 +11,9 @@ import com.yakim.middleware.resilio.spring.GovernedResources;
 import com.yakim.middleware.resilio.spring.HeaderSubjectResolver;
 import com.yakim.middleware.resilio.spring.SharedQuotaInterceptor;
 import com.yakim.middleware.resilio.spring.SubjectResolver;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -45,15 +48,30 @@ public class ResilioSharedQuotaAutoConfiguration {
         return new HeaderSubjectResolver(properties.getSharedQuota().getSubjectHeader());
     }
 
+    /**
+     * 降级放行事件的 Micrometer 桥接。宿主没有 MeterRegistry 时这个 bean 不存在，
+     * 判定路径退化为 SharedQuotaEvents.none()——事件是观测增强，不是判定前提。
+     */
+    @Bean
+    @ConditionalOnClass(name = "io.micrometer.core.instrument.MeterRegistry")
+    @ConditionalOnBean(io.micrometer.core.instrument.MeterRegistry.class)
+    @ConditionalOnMissingBean
+    public SharedQuotaEvents resilioSharedQuotaEvents(io.micrometer.core.instrument.MeterRegistry registry) {
+        return (ref, policy) -> registry.counter("resilio.shared.quota.degraded",
+                "quota", ref.quotaId(), "policy", policy.name()).increment();
+    }
+
     @Bean
     @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
     @ConditionalOnMissingBean(SharedQuotaGate.class)
     public SharedQuotaGate resilioSharedQuotaGate(StringRedisTemplate redisTemplate,
-                                                  ResilioSpringProperties properties) {
+                                                  ResilioSpringProperties properties,
+                                                  ObjectProvider<SharedQuotaEvents> events) {
         ResilioSpringProperties.SharedQuota quota = properties.getSharedQuota();
         SharedQuotaKeys keys = SharedQuotaKeys.ofBase64Secret(quota.getSubjectSecret());
         SharedQuotaEvaluator evaluator = new SharedQuotaEvaluator(keys, new RedisSharedQuotaStore(redisTemplate));
-        return new RuleBasedSharedQuotaGate(evaluator, keys, ref -> quota.getFallback().toRateLimit());
+        return new RuleBasedSharedQuotaGate(evaluator, keys, ref -> quota.getFallback().toRateLimit(),
+                events.getIfAvailable(SharedQuotaEvents::none));
     }
 
     @Bean

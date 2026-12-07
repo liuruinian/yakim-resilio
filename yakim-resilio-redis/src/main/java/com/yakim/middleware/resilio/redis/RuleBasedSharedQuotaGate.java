@@ -2,6 +2,7 @@ package com.yakim.middleware.resilio.redis;
 
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
 import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.SharedQuotaEvents;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaGate;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
@@ -21,13 +22,19 @@ public final class RuleBasedSharedQuotaGate implements SharedQuotaGate {
 
     public RuleBasedSharedQuotaGate(SharedQuotaEvaluator evaluator, SharedQuotaKeys keys,
                                     Function<SharedQuotaRef, RateLimit> fallbackRates) {
+        this(evaluator, keys, fallbackRates, SharedQuotaEvents.none());
+    }
+
+    public RuleBasedSharedQuotaGate(SharedQuotaEvaluator evaluator, SharedQuotaKeys keys,
+                                    Function<SharedQuotaRef, RateLimit> fallbackRates,
+                                    SharedQuotaEvents events) {
         Map<QuotaFailurePolicy, SharedQuotaGuard> built = new EnumMap<>(QuotaFailurePolicy.class);
         // 缺少保底速率时不能静默放量：保留 LOCAL_FALLBACK，但判定会落到“未配置”而拒绝。
         Function<SharedQuotaRef, RateLimit> rates = fallbackRates == null ? ref -> null : fallbackRates;
         for (QuotaFailurePolicy policy : QuotaFailurePolicy.values()) {
             built.put(policy, new SharedQuotaGuard(evaluator,
                     new SharedQuotaFailureHandler(keys, policy,
-                            policy == QuotaFailurePolicy.LOCAL_FALLBACK ? rates : null)));
+                            policy == QuotaFailurePolicy.LOCAL_FALLBACK ? rates : null, events)));
         }
         this.guards = Map.copyOf(built);
     }

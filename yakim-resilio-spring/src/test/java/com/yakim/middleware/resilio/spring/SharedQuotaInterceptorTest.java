@@ -51,9 +51,29 @@ class SharedQuotaInterceptorTest {
     }
 
     @Test
-    void degradedRequestPasses() {
-        Probe probe = new Probe(new QuotaDecision.Degraded("LOCAL_FALLBACK"), RULES);
-        assertTrue(handler(probe).preHandle(request(HEADER, "alice"), new MockHttpServletResponse(), smsHandler()));
+    void degradedRequestPassesAndMarksTheResponse() {
+        Probe probe = new Probe(new QuotaDecision.Degraded("LOCAL_FALLBACK:connection refused"), RULES);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertTrue(handler(probe).preHandle(request(HEADER, "alice"), response, smsHandler()));
+        assertEquals("LOCAL_FALLBACK", response.getHeader(SharedQuotaInterceptor.DEGRADED_HEADER),
+                "降级放行必须让调用方看见——值是稳定策略名，不含内部细节");
+    }
+
+    @Test
+    void degradedReasonWithoutPolicyPrefixFallsBackToGenericMark() {
+        Probe probe = new Probe(new QuotaDecision.Degraded("custom"), RULES);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertTrue(handler(probe).preHandle(request(HEADER, "alice"), response, smsHandler()));
+        assertEquals("DEGRADED", response.getHeader(SharedQuotaInterceptor.DEGRADED_HEADER));
+    }
+
+    @Test
+    void healthyAdmissionCarriesNoDegradedHeader() {
+        Probe probe = new Probe(new QuotaDecision.Allowed(1), RULES);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertTrue(handler(probe).preHandle(request(HEADER, "alice"), response, smsHandler()));
+        assertEquals(null, response.getHeader(SharedQuotaInterceptor.DEGRADED_HEADER),
+                "正常放行不能带降级标记，否则监控会把健康流量也算成降级");
     }
 
     @Test
