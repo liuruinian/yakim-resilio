@@ -16,6 +16,7 @@ interface ApprovalRow {
   id: string
   action: string
   targetRef: string
+  payloadHash: string
   state: string
   requester: string
   approver: string | null
@@ -36,6 +37,13 @@ interface QuotaRow {
   pendingProjection: boolean
 }
 
+interface Draft {
+  applicationId: string
+  scope: Record<string, string>
+  expectedRevision: number
+  policy: Record<string, unknown>
+}
+
 const session = useSession()
 
 const authorization = ref('Bearer ')
@@ -47,6 +55,14 @@ const approvals = ref<ApprovalRow[]>([])
 const quotas = ref<QuotaRow[]>([])
 const loading = ref(false)
 const failure = ref<string | null>(null)
+const notice = ref<string | null>(null)
+
+const draft = ref<Draft | null>(null)
+const draftText = ref('')
+const releaseReason = ref('')
+const commandHash = ref<string | null>(null)
+const idempotencyKey = ref<string | null>(null)
+const composerOpen = ref(false)
 
 const tabs = [
   { key: 'releases', label: '发布', action: 'release:read' },
@@ -56,8 +72,6 @@ const tabs = [
 
 /** 没有对应 action 的页签不展示：后端也会拒，但没必要让用户点一次才知道。 */
 const visibleTabs = computed(() => tabs.filter((item) => session.can(item.action) || item.key === tab.value))
-
-const currentTab = computed(() => tabs.find((item) => item.key === tab.value)!)
 
 onMounted(() => {
   void session.restore().then(() => {
@@ -94,7 +108,113 @@ async function submitLogin() {
 
 function switchTab(next: 'releases' | 'approvals' | 'quotas') {
   tab.value = next
+  notice.value = null
   void load()
+}
+
+async function openComposer() {
+  failure.value = null
+  notice.value = null
+  try {
+    const loaded = await session.call<Draft>('/console/api/releases/draft')
+    draft.value = loaded
+    draftText.value = JSON.stringify(loaded.policy, null, 2)
+    commandHash.value = null
+    idempotencyKey.value = null
+    composerOpen.value = true
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+function buildCommand() {
+  if (!draft.value) throw new Error('草稿未加载')
+  // 解析失败要当场说清楚，否则会把「JSON 写错」误报成发布失败。
+  return {
+    scope: draft.value.scope,
+    expectedRevision: draft.value.expectedRevision,
+    policy: JSON.parse(draftText.value),
+    reason: releaseReason.value
+  }
+}
+
+async function computeHash() {
+  failure.value = null
+  notice.value = null
+  try {
+    const body = buildCommand()
+    const result = await session.call<{ commandHash: string }>('/console/api/releases/command-hash', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+    commandHash.value = result.commandHash
+    idempotencyKey.value = crypto.randomUUID()
+    notice.value = '哈希已计算。提交审批时用它，批准后才能发版。'
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function submitApproval() {
+  failure.value = null
+  notice.value = null
+  if (!commandHash.value || !draft.value) {
+    failure.value = '先计算哈希'
+    return
+  }
+  try {
+    await session.call('/console/api/approvals', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'release:create',
+        // targetRef 必须是 application id：闸门按它匹配，写别的名字会让审批永远匹配不上。
+        targetRef: draft.value.applicationId,
+        reason: releaseReason.value || '控制台提交',
+        payloadHash: commandHash.value
+      })
+    })
+    notice.value = '审批已提交，等待第二人批准。'
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function publish() {
+  failure.value = null
+  notice.value = null
+  try {
+    const body = buildCommand()
+    await session.call('/console/api/releases', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey.value ?? crypto.randomUUID() },
+      body: JSON.stringify(body)
+    })
+    notice.value = '发布已接受，稍后刷新查看投递与确认状态。'
+    composerOpen.value = false
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function decide(row: ApprovalRow, approve: boolean) {
+  failure.value = null
+  notice.value = null
+  try {
+    await session.call(`/console/api/approvals/${row.id}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({
+        approve,
+        note: approve ? '控制台批准' : '控制台驳回',
+        // 批准必须带内容哈希：审的是内容，不是意图。
+        payloadHash: row.payloadHash
+      })
+    })
+    notice.value = approve ? '已批准' : '已驳回'
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
 }
 </script>
 
@@ -134,8 +254,28 @@ function switchTab(next: 'releases' | 'approvals' | 'quotas') {
       </nav>
 
       <p v-if="failure" class="bad">{{ failure }}</p>
+      <p v-if="notice" class="ok">{{ notice }}</p>
 
       <section v-if="tab === 'releases'">
+        <div class="bar">
+          <button v-if="session.can('release:write')" @click="openComposer">新建发布</button>
+        </div>
+
+        <div v-if="composerOpen && draft" class="composer">
+          <p class="hint">
+            基于第 {{ draft.expectedRevision }} 版预填。改完后先算哈希，再提交审批；批准后同内容才能发版。
+          </p>
+          <textarea v-model="draftText" spellcheck="false" rows="14"></textarea>
+          <input v-model="releaseReason" placeholder="变更原因" />
+          <div class="bar">
+            <button @click="computeHash">计算哈希</button>
+            <button :disabled="!commandHash" @click="submitApproval">提交审批</button>
+            <button :disabled="!commandHash" @click="publish">发布</button>
+            <button class="ghost" @click="composerOpen = false">收起</button>
+          </div>
+          <p v-if="commandHash" class="hint">命令哈希 <code>{{ commandHash }}</code></p>
+        </div>
+
         <table>
           <thead>
             <tr>
@@ -169,7 +309,7 @@ function switchTab(next: 'releases' | 'approvals' | 'quotas') {
         <table>
           <thead>
             <tr>
-              <th>操作</th><th>目标</th><th>状态</th><th>申请人</th><th>审批人</th><th>自审</th><th>到期</th>
+              <th>操作</th><th>目标</th><th>状态</th><th>申请人</th><th>审批人</th><th>自审</th><th>内容哈希</th><th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -180,9 +320,16 @@ function switchTab(next: 'releases' | 'approvals' | 'quotas') {
               <td>{{ row.requester }}</td>
               <td>{{ row.approver ?? '—' }}</td>
               <td :class="row.selfApproved ? 'warn' : ''">{{ row.selfApproved ? '是' : '否' }}</td>
-              <td><code>{{ row.expiresAt }}</code></td>
+              <td><code>{{ row.payloadHash.slice(0, 12) }}</code></td>
+              <td>
+                <template v-if="row.state === 'PENDING' && session.can('approval:decide')">
+                  <button @click="decide(row, true)">批准</button>
+                  <button class="danger" @click="decide(row, false)">驳回</button>
+                </template>
+                <span v-else class="hint">—</span>
+              </td>
             </tr>
-            <tr v-if="!approvals.length"><td colspan="7" class="empty">该状态下没有审批单</td></tr>
+            <tr v-if="!approvals.length"><td colspan="8" class="empty">该状态下没有审批单</td></tr>
           </tbody>
         </table>
       </section>
@@ -213,10 +360,6 @@ function switchTab(next: 'releases' | 'approvals' | 'quotas') {
           </tbody>
         </table>
       </section>
-
-      <p class="hint">
-        当前页签：{{ currentTab.label }}。数字为只读投影，写操作仍走 /api/v1 并受审批闸门约束。
-      </p>
     </main>
   </div>
 </template>
@@ -242,7 +385,25 @@ header {
 
 .ghost { margin-left: auto; }
 
+.bar { display: flex; gap: 8px; margin: 10px 0; }
+
 .filters { margin-bottom: 10px; }
+
+.composer { display: grid; gap: 8px; margin-bottom: 18px; }
+
+textarea {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px;
+  width: 100%;
+  resize: vertical;
+}
+
+textarea:focus { outline: none; border-color: var(--accent); }
 
 select {
   font: inherit;
@@ -252,6 +413,8 @@ select {
   border-radius: 6px;
   padding: 6px 10px;
 }
+
+.danger { color: var(--bad); }
 
 .hint { color: var(--muted); font-size: 12px; line-height: 1.6; }
 

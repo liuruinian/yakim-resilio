@@ -30,4 +30,17 @@ public interface ConsoleReleaseMapper {
             LIMIT #{limit}
             """)
     List<Map<String, Object>> listReleases(@Param("appId") String appId, @Param("limit") int limit);
+
+    /**
+     * 最新一版发布，供「新建发布」页面预填草稿：
+     * 没有它，用户只能手输整份策略文档，而手输必然写错 scope 或版本号。
+     */
+    @Select("""
+            SELECT id, revision, envelope
+            FROM resilio.policy_release
+            WHERE application_id = #{appId}::uuid
+            ORDER BY revision DESC
+            LIMIT 1
+            """)
+    Map<String, Object> latest(@Param("appId") String appId);
 }
