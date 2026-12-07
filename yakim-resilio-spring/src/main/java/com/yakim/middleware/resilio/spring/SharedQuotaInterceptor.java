@@ -2,6 +2,7 @@ package com.yakim.middleware.resilio.spring;
 
 import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaGate;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRuleSource;
@@ -21,9 +22,10 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * 本地 Lease 仍由 {@link GovernedInterceptor} 完成，且拒绝信号会被视为取消而非依赖失败。
  */
 public final class SharedQuotaInterceptor implements HandlerInterceptor {
-    /** 降级放行时写入的响应头：值是故障策略名（FAIL_OPEN / LOCAL_FALLBACK），稳定且不含内部细节。
-     *  没有它，降级响应与正常放行完全同构，调用方无法区分「已受保护」和「只是在放行」。*/
-    public static final String DEGRADED_HEADER = "X-Resilio-Quota-Degraded";
+    /** @deprecated 用 {@link com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark#HEADER}。 */
+    @Deprecated
+    public static final String DEGRADED_HEADER =
+            com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark.HEADER;
 
     private final GovernedResources resources;
     private final SharedQuotaRuleSource rules;
@@ -62,8 +64,7 @@ public final class SharedQuotaInterceptor implements HandlerInterceptor {
             // Degraded（权威不可用但按策略放行）也走这里：此时不再保证全局总量。
             // 必须让调用方看见这个状态——响应头是最便宜也最不可能被忽略的出口。
             if (decision instanceof QuotaDecision.Degraded degraded) {
-                int colon = degraded.reason().indexOf(':');
-                response.setHeader(DEGRADED_HEADER, colon > 0 ? degraded.reason().substring(0, colon) : "DEGRADED");
+                response.setHeader(QuotaResponseMark.HEADER, QuotaResponseMark.policyOf(degraded.reason()));
             }
             return true;
         }

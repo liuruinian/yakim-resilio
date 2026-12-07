@@ -6,6 +6,7 @@ import com.yakim.middleware.resilio.adapter.RejectionCode;
 import com.yakim.middleware.resilio.core.Admission;
 import com.yakim.middleware.resilio.core.Lease;
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.core.Outcome;
 import com.yakim.middleware.resilio.webflux.SharedQuotaBinding;
@@ -93,8 +94,17 @@ public final class GovernedGlobalFilter implements GlobalFilter, Ordered {
                         ? missingSubject(exchange, chain, lease)
                         : quota.gate().decide(rule, subject)
                                 .flatMap(decision -> decision.admitted()
-                                        ? proceed(exchange, chain, lease)
+                                        ? proceed(mark(exchange, decision), chain, lease)
                                         : rejectQuota(exchange, lease, decision)));
+    }
+
+    /** 降级放行时把策略名写进响应头：与 Servlet 侧同一头名同一取值规则。 */
+    private ServerWebExchange mark(ServerWebExchange exchange, QuotaDecision decision) {
+        if (decision instanceof QuotaDecision.Degraded degraded) {
+            exchange.getResponse().getHeaders().set(QuotaResponseMark.HEADER,
+                    QuotaResponseMark.policyOf(degraded.reason()));
+        }
+        return exchange;
     }
 
     private Mono<Void> missingSubject(ServerWebExchange exchange, GatewayFilterChain chain, Lease lease) {

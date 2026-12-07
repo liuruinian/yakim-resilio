@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
 import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
+import com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRuleSource;
@@ -69,6 +70,25 @@ class GovernedWebFilterQuotaTest {
         MockServerWebExchange exchange = exchange("alice");
         filter.filter(exchange, passThrough()).block();
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exchange.getResponse().getStatusCode());
+    }
+
+    @Test
+    void degradedAdmissionMarksTheResponseWithPolicyName() {
+        GovernedWebFilter filter = filter(ruleSource(true),
+                decided(new QuotaDecision.Degraded("FAIL_OPEN:connection refused")), true);
+        MockServerWebExchange exchange = exchange("alice");
+        filter.filter(exchange, passThrough()).block();
+        assertEquals("FAIL_OPEN", exchange.getResponse().getHeaders().getFirst(QuotaResponseMark.HEADER),
+                "降级放行必须让调用方看见，与 Servlet 侧同一头名同一取值规则");
+    }
+
+    @Test
+    void healthyAdmissionCarriesNoDegradedMark() {
+        GovernedWebFilter filter = filter(ruleSource(true), decided(new QuotaDecision.Allowed(1)), true);
+        MockServerWebExchange exchange = exchange("alice");
+        filter.filter(exchange, passThrough()).block();
+        assertEquals(null, exchange.getResponse().getHeaders().getFirst(QuotaResponseMark.HEADER),
+                "正常放行不能带降级标记，否则监控会把健康流量也算成降级");
     }
 
     @Test

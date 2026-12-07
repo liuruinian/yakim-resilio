@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.yakim.middleware.resilio.adapter.GovernancePolicySource;
 import com.yakim.middleware.resilio.adapter.quota.QuotaDecision;
+import com.yakim.middleware.resilio.adapter.quota.QuotaResponseMark;
 import com.yakim.middleware.resilio.adapter.quota.QuotaFailurePolicy;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRef;
 import com.yakim.middleware.resilio.adapter.quota.SharedQuotaRule;
@@ -102,6 +103,25 @@ class GovernedGlobalFilterQuotaTest {
         MockServerWebExchange exchange = exchange("alice", "other-route");
         filter.filter(exchange, passThrough()).block();
         assertTrue(called.get() == false, "未列入 route-resources 的路由不应调用配额门面");
+    }
+
+    @Test
+    void degradedAdmissionMarksTheResponseWithPolicyName() {
+        GovernedGlobalFilter filter = filter((rule, subject) -> Mono.just(
+                new QuotaDecision.Degraded("LOCAL_FALLBACK:connection refused")), true);
+        MockServerWebExchange exchange = exchange("alice", "sms-route");
+        filter.filter(exchange, passThrough()).block();
+        assertEquals("LOCAL_FALLBACK", exchange.getResponse().getHeaders().getFirst(QuotaResponseMark.HEADER),
+                "降级放行必须让调用方看见，与 Servlet 侧同一头名同一取值规则");
+    }
+
+    @Test
+    void healthyAdmissionCarriesNoDegradedMark() {
+        GovernedGlobalFilter filter = filter((rule, subject) -> Mono.just(new QuotaDecision.Allowed(1)), true);
+        MockServerWebExchange exchange = exchange("alice", "sms-route");
+        filter.filter(exchange, passThrough()).block();
+        assertEquals(null, exchange.getResponse().getHeaders().getFirst(QuotaResponseMark.HEADER),
+                "正常放行不能带降级标记，否则监控会把健康流量也算成降级");
     }
 
     private GovernedGlobalFilter filter(com.yakim.middleware.resilio.webflux.ReactiveSharedQuotaGate gate,
