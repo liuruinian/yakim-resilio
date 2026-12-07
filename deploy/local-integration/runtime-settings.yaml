@@ -26,3 +26,5 @@ data:
   # 开放审批：控制面的发布入口会因此要求先有审批（requireApproval），
   # 管理台的审批提交/决策也才装配得起来。
   RESILIO_APPROVAL_ENABLED: "true"
+  # 仅 enabled 不拦发布：必须同时打开 enforce-release，否则发版会直接成功（已实测）。
+  RESILIO_APPROVAL_ENFORCE_RELEASE: "true"
