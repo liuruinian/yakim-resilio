@@ -34,7 +34,7 @@ class LocalReleaseTest {
     private MachineService machines() {
         // 默认走静态开发令牌鉴权；OIDC 路径由 OidcAuthorizerTest 覆盖。
         return new MachineService(store, settings, new StaticAdminAuthorizer(
-                settings.adminToken(), settings.appToken(), tokenHash -> store.session((String) tokenHash)));
+                settings.adminToken(), settings.appToken(), "", tokenHash -> store.session((String) tokenHash)));
     }
 
     private String wire(long revision) {
