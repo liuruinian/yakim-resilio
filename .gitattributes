@@ -1,0 +1,4 @@
+# 迁移脚本必须固定为 LF：Flyway 的 checksum 是按内容字节算的，
+# 一旦在不同检出下变成 CRLF，本地校验就会报 "Migration checksum mismatch"。
+# 这已经在本地集成库上真实发生过一次（V1 applied -991202824 / resolved -467607885）。
+*.sql text eol=lf
