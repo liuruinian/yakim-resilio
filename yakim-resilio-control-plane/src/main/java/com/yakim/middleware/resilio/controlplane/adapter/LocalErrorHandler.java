@@ -35,4 +35,19 @@ public class LocalErrorHandler {
     public ResponseEntity<?> database(DataAccessException failure) {
         return ResponseEntity.status(503).body(Map.of("reason", "STORE_UNAVAILABLE"));
     }
+
+    /**
+     * Sa-Token 未登录/会话过期。不映射的话会变成 500，前端无法区分「会话过期」与「服务端故障」，
+     * 排查时会往错误方向找。原因码保持稳定，不携带会话或令牌内容。
+     */
+    @ExceptionHandler(cn.dev33.satoken.exception.NotLoginException.class)
+    public ResponseEntity<?> notLoggedIn(cn.dev33.satoken.exception.NotLoginException failure) {
+        return ResponseEntity.status(401).body(Map.of("reason", "NOT_LOGGED_IN"));
+    }
+
+    /** Sa-Token 权限不足（@SaCheckPermission 未通过）。 */
+    @ExceptionHandler(cn.dev33.satoken.exception.NotPermissionException.class)
+    public ResponseEntity<?> notPermitted(cn.dev33.satoken.exception.NotPermissionException failure) {
+        return ResponseEntity.status(403).body(Map.of("reason", "ROLE_REQUIRED"));
+    }
 }

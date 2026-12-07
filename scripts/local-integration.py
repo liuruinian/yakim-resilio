@@ -464,6 +464,12 @@ def deploy():
         jar = ROOT / module / "target" / f"{module}-0.1.0-SNAPSHOT.jar"
         if not jar.exists():
             raise RuntimeError("请先运行 mvn -Pcontrol-plane verify")
+        # 产物新鲜度：jar 比源码旧就拒绝部署。
+        # 否则 deploy 会拿旧 jar 镜像照样报“双副本已就绪”，排查时会误以为是代码没生效。
+        newest = max((p.stat().st_mtime for p in (ROOT / module / "src").rglob("*") if p.is_file()),
+                     default=0)
+        if jar.stat().st_mtime < newest:
+            raise RuntimeError(f"{module} 的 jar 旧于源码，请先重新 mvn -Pcontrol-plane package")
         digest = hashlib.sha256(jar.read_bytes()).hexdigest()[:12]
         image = f"{module}:local-{digest}"
         run(["docker", "build", "--pull=false", "-f", str(ROOT / "deploy/local-integration/Dockerfile"),

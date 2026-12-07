@@ -20,3 +20,6 @@ data:
   RESILIO_SECURITY_ACTIONS: >-
     session:login,release:write,release:read,quota:write,quota:read,
     approval:submit,approval:decide,approval:read,audit:read
+  # 静态令牌的主体角色是 development-admin（Principal.development 写死的），
+  # 不写进来管理台登录后 actions 会是空集，所有 @SaCheckPermission 全部 403。
+  RESILIO_SECURITY_ROLES: "development-admin,resilio-admin"
