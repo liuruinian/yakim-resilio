@@ -52,9 +52,10 @@ public class SecurityConfiguration {
 
     @Bean
     @ConditionalOnProperty(prefix = "resilio.security", name = "enabled", havingValue = "false", matchIfMissing = true)
-    public AdminAuthorizer staticAdminAuthorizer(LocalIntegration settings, ReleaseStore store, AuditStore audit) {
+    public AdminAuthorizer staticAdminAuthorizer(LocalIntegration settings, ReleaseStore store, AuditStore audit,
+                                                 @Value("${resilio.reviewer-token:}") String reviewerToken) {
         return new AuditingAdminAuthorizer(new StaticAdminAuthorizer(settings.adminToken(), settings.appToken(),
-                tokenHash -> store.session((String) tokenHash)), audit);
+                reviewerToken, tokenHash -> store.session((String) tokenHash)), audit);
     }
 
     /**

@@ -17,11 +17,14 @@ import com.yakim.middleware.resilio.rule.protocol.RuleCodec;
 public final class StaticAdminAuthorizer implements AdminAuthorizer {
     private final String adminToken;
     private final String appToken;
+    private final String reviewerToken;
     private final Function<String, Object> sessionLookup;
 
-    public StaticAdminAuthorizer(String adminToken, String appToken, Function<String, Object> sessionLookup) {
+    public StaticAdminAuthorizer(String adminToken, String appToken, String reviewerToken,
+                                 Function<String, Object> sessionLookup) {
         this.adminToken = adminToken;
         this.appToken = appToken;
+        this.reviewerToken = reviewerToken;
         this.sessionLookup = sessionLookup;
     }
 
@@ -30,6 +33,9 @@ public final class StaticAdminAuthorizer implements AdminAuthorizer {
         // 开发模式令牌没有角色概念，action 仅用于审计，不参与判定。
         String token = AdminAuthorizer.bearerToken(authorization);
         if (equal(token, adminToken)) return Principal.development("static-admin-token");
+        // 第二把钥匙：主体名不同，才能让「四眼原则」在本地也走得通正向路径。
+        // 注意：它仍然只是另一个长期共享秘密，不是生产级身份，不能代替 OIDC。
+        if (equal(token, reviewerToken)) return Principal.development("static-reviewer-token");
         // 应用令牌与 SDK 会话都不是管理员：明确区分 403 与 401，避免客户端反复重试。
         if (equal(token, appToken) || sessionLookup.apply(RuleCodec.sha256(token)) != null) {
             throw new CommandRejected(CommandRejected.Kind.FORBIDDEN, "ADMIN_REQUIRED");
