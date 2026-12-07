@@ -65,3 +65,7 @@ __pycache__/
 *.pem
 *.p12
 *.jks
+# 前端产物与依赖：由 console/ 构建产生，不进仓库
+console/node_modules/
+console/dist/
+yakim-resilio-control-plane/src/main/resources/static/console/
