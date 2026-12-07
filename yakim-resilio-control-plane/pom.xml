@@ -118,5 +118,64 @@
                 </plugins>
             </build>
         </profile>
+
+        <!--
+          管理台产物打包。
+          刻意不让 Maven 去调 npm：那会把构建再绑一层 Node 版本与网络依赖，
+          而本机/CI 的 Node 可用性不一致。这里只负责“把已经构建好的 dist 放进 jar”，
+          并在 dist 不存在时直接失败——避免静默产出一个没有管理台的镜像。
+          用法：先在 console/ 下 npm run build，再 mvn -Pcontrol-plane,console package。
+        -->
+        <profile>
+            <id>console</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-enforcer-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>console-dist-exists</id>
+                                <phase>validate</phase>
+                                <goals>
+                                    <goal>enforce</goal>
+                                </goals>
+                                <configuration>
+                                    <rules>
+                                        <requireFilesExist>
+                                            <message>缺少 console/dist/index.html，请先在 console/ 下执行 npm run build</message>
+                                            <files>
+                                                <file>${project.parent.basedir}/console/dist/index.html</file>
+                                            </files>
+                                        </requireFilesExist>
+                                    </rules>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>copy-console-dist</id>
+                                <phase>process-resources</phase>
+                                <goals>
+                                    <goal>copy-resources</goal>
+                                </goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.outputDirectory}/static/console</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${project.parent.basedir}/console/dist</directory>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>
