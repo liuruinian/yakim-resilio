@@ -47,13 +47,13 @@ export const useSession = defineStore('session', () => {
     return text ? (JSON.parse(text) as T) : ({} as T)
   }
 
-  async function login(authorization: string) {
+  async function login(username: string, password: string) {
     busy.value = true
     error.value = null
     try {
       const result = await call<{ tokenValue: string; subject: string; roles: string[]; actions: string[] }>(
         '/console/api/session/login',
-        { method: 'POST', body: JSON.stringify({ authorization }) }
+        { method: 'POST', body: JSON.stringify({ username, password }) }
       )
       remember(result.tokenValue)
       info.value = { subject: result.subject, roles: result.roles, actions: result.actions }

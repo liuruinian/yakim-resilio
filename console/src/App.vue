@@ -46,7 +46,8 @@ interface Draft {
 
 const session = useSession()
 
-const authorization = ref('Bearer ')
+const username = ref('')
+const password = ref('')
 const tab = ref<'releases' | 'approvals' | 'quotas'>('releases')
 const stateFilter = ref<string>('PENDING')
 
@@ -107,7 +108,7 @@ async function load() {
 }
 
 async function submitLogin() {
-  await session.login(authorization.value.trim())
+  await session.login(username.value.trim(), password.value)
   if (session.info) await load()
 }
 
@@ -271,10 +272,12 @@ async function decide(row: ApprovalRow, approve: boolean) {
     <main v-if="!session.info" class="login">
       <h2>登录</h2>
       <p class="hint">
-        使用控制面的管理员凭据换取会话。凭据只用于本次登录请求，返回的会话令牌存在 sessionStorage，
-        关闭标签页即失效。
+        使用管理台账号登录。密码只在本次请求中提交，后端以 PBKDF2 校验，返回的会话令牌存在
+        sessionStorage，关闭标签页即失效。
       </p>
-      <input v-model="authorization" placeholder="Bearer &lt;admin token&gt;" spellcheck="false" />
+      <input v-model="username" placeholder="用户名" autocomplete="username" spellcheck="false" />
+      <input v-model="password" type="password" placeholder="密码" autocomplete="current-password"
+             @keyup.enter="submitLogin" />
       <button :disabled="session.busy" @click="submitLogin">登录</button>
       <p v-if="session.error" class="bad">{{ session.error }}</p>
     </main>

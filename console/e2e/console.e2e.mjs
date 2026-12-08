@@ -11,12 +11,12 @@ import { chromium } from 'playwright-core'
 import { readFileSync } from 'node:fs'
 
 const BASE = process.env.CONSOLE_BASE || 'http://127.0.0.1:18080/console/'
-const tokenFile = process.argv[2]
-if (!tokenFile) {
-  console.error('用法: node e2e/console.e2e.mjs <token-file>')
+const credentialsFile = process.argv[2]
+if (!credentialsFile) {
+  console.error('用法: node e2e/console.e2e.mjs <credentials-file>  （第一行用户名，第二行密码）')
   process.exit(2)
 }
-const TOKEN = readFileSync(tokenFile, 'utf8').trim()
+const [USERNAME, PASSWORD] = readFileSync(credentialsFile, 'utf8').trim().split(/\r?\n/)
 
 const results = []
 const pageErrors = []
@@ -40,13 +40,17 @@ try {
   await page.goto(BASE, { waitUntil: 'networkidle' })
 
   await step('登录页渲染', async () => {
-    await page.locator('input[placeholder*="Bearer"]').waitFor({ timeout: 10000 })
+    await page.locator('input[placeholder="用户名"]').waitFor({ timeout: 10000 })
   })
 
   await step('登录成功并显示身份', async () => {
-    await page.locator('input[placeholder*="Bearer"]').fill(TOKEN)
+    await page.locator('input[placeholder="用户名"]').fill(USERNAME)
+    await page.locator('input[placeholder="密码"]').fill(PASSWORD)
     await page.getByRole('button', { name: '登录' }).click()
-    await page.locator('text=static-admin-token').waitFor({ timeout: 10000 })
+    // 用 header 里的第一个 code 断言主体名：text=admin 会同时命中 development-admin。
+    await page.waitForFunction(
+      (name) => document.querySelector('header code')?.textContent?.trim() === name,
+      USERNAME, { timeout: 10000 })
   })
 
   await step('发布列表有数据', async () => {
@@ -67,7 +71,8 @@ try {
 
   await step('配额：投影后已同步且版本一致', async () => {
     await page.getByRole('button', { name: '立即投影' }).click()
-    await page.locator('text=已同步').first().waitFor({ timeout: 10000 })
+    // 手动投影与 15s 定时驱动可能互相补位，这里断言「最终同步」而不锁死是哪条路径做到的。
+    await page.locator('text=已同步').first().waitFor({ timeout: 30000 })
     const row = page.locator('tr', { hasText: 'demo.quota' }).first()
     const cells = await row.locator('td').allInnerTexts()
     // 列序：环境 域 配额 许可 周期 突发 版本 已投影 投影状态
@@ -76,7 +81,7 @@ try {
 
   await step('退出回到登录页', async () => {
     await page.getByRole('button', { name: '退出' }).click()
-    await page.locator('input[placeholder*="Bearer"]').waitFor({ timeout: 10000 })
+    await page.locator('input[placeholder="用户名"]').waitFor({ timeout: 10000 })
   })
 
   await step('浏览器无未捕获异常', async () => {

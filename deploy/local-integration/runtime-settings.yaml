@@ -16,6 +16,9 @@ data:
   LOGGING_LEVEL_COM_ALIBABA_NACOS: WARN
   # 管理台：只开放 /console/api/**（Sa-Token 会话），不影响 /api/v1/** 的机器凭据。
   RESILIO_CONSOLE_ENABLED: "true"
+  # 引导管理员用户名与角色；密码只来自 Secret，不写在这里。
+  RESILIO_CONSOLE_ADMIN_USERNAME: admin
+  RESILIO_CONSOLE_ADMIN_ROLES: development-admin
   # 未列出的 action 一律拒绝，所以 session:login 必须显式列出，否则登不进去。
   RESILIO_SECURITY_ACTIONS: >-
     session:login,release:write,release:read,quota:write,quota:read,

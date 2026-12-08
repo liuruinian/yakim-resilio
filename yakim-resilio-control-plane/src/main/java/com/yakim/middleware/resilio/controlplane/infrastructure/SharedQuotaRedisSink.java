@@ -20,15 +20,27 @@ public final class SharedQuotaRedisSink implements SharedQuotaSink {
     @Override
     public Result apply(SharedQuotaSpec spec, long epoch, long expectedEpoch) {
         try {
-            return switch (evaluator.publish(spec.ref(), spec.toConfig(epoch), toRedisExpected(expectedEpoch))) {
-                case APPLIED -> Result.APPLIED;
-                case STALE -> Result.STALE;
-                case CONFLICT -> Result.CONFLICT;
-            };
+            Result result = publish(spec, epoch, toRedisExpected(expectedEpoch));
+            if (result == Result.CONFLICT && expectedEpoch > 0) {
+                // Redis 可能被清空而 PG 游标还停在旧值（重启丢内存数据就会这样），
+                // 此时期望值永远对不上，投影会永久 CONFLICT。
+                // 用 ABSENT 重试一次：**只有键真的不存在**才能写入；
+                // 若 Redis 里是更新版本，这次仍然 CONFLICT，不会覆盖。
+                return publish(spec, epoch, SharedQuotaEvaluator.ABSENT_EPOCH);
+            }
+            return result;
         } catch (DataAccessException | SharedQuotaUnavailableException failure) {
-            // 保持待投影状态，下一轮重试；绝不在投影失败时把进度写成功。
+            // 保持待投影状态，下一轮重试；绝不在投影失败时把进度写成成功。
             return Result.UNAVAILABLE;
         }
+    }
+    
+    private Result publish(SharedQuotaSpec spec, long epoch, long expected) {
+        return switch (evaluator.publish(spec.ref(), spec.toConfig(epoch), expected)) {
+            case APPLIED -> Result.APPLIED;
+            case STALE -> Result.STALE;
+            case CONFLICT -> Result.CONFLICT;
+        };
     }
 
     /**
