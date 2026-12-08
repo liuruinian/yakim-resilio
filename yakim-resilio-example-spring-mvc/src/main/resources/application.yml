@@ -1,0 +1,65 @@
+# 默认 profile：零外部依赖，直接 `mvn spring-boot:run` 即可。
+# 策略来自 properties 源；数值刻意很小，方便一次连点就能看到 429。
+server:
+  port: 8080
+
+spring:
+  application:
+    name: resilio-example-spring-mvc
+
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+      route-resources:
+        "[/api/demo/mapped/{id}]": demo.mapped
+        "[/api/demo/flaky]": demo.flaky
+    circuitbreaker:
+      enabled: true
+    policies:
+      # 注解声明的资源：1 个/5s、突发 2 —— 第三次请求必然 429。
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 1
+            period: 5s
+            burst: 2
+      # 路由映射的资源：额度宽，只用来验证映射生效。
+      "[demo.mapped]":
+        policy-id: demo-mapped-policy
+        max-concurrent-calls: 8
+        rate-rules:
+          - policy-id: demo-mapped-rate
+            permits: 100
+            period: 1s
+            burst: 50
+      # 入站熔断：2 次调用里失败率 ≥50% 即打开，保持 60s。
+      "[demo.flaky]":
+        policy-id: demo-flaky-policy
+        max-concurrent-calls: 8
+        rate-rules:
+          - policy-id: demo-flaky-rate
+            permits: 50
+            period: 1s
+            burst: 20
+        circuit:
+          window-type: COUNT
+          window-size: 4
+          min-calls: 2
+          failure-rate-bps: 5000
+          slow-call-rate-bps: 10000
+          slow-call: 200ms
+          open: 60s
+          half-open-max-calls: 1
+          half-open-max: 30s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics

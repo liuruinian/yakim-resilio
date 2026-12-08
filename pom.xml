@@ -172,6 +172,8 @@
                 <module>yakim-resilio-redis</module>
                 <module>yakim-resilio-control-plane</module>
                 <module>yakim-resilio-example-local</module>
+                <module>yakim-resilio-example-spring-mvc</module>
+                <module>yakim-resilio-example-spring-webflux</module>
             </modules>
         </profile>
     </profiles>

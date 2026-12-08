@@ -1,0 +1,32 @@
+# WebFlux 样例：同样零外部依赖，`mvn spring-boot:run` 直接起。
+server:
+  port: 8081
+
+spring:
+  application:
+    name: resilio-example-spring-webflux
+
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    reactive:
+      # 只能是路由模板；WebFilter 拿不到处理器注解，用原始 URI 会把高基数路径登记成资源。
+      route-resources:
+        "[/api/demo/{id}]": demo.request
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 1
+            period: 5s
+            burst: 2
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics

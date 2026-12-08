@@ -1,0 +1,40 @@
+# 共享配额：跨 Pod 总量控制，阈值存放在 Redis 的权威配置键里，不在本文件。
+# 启动前需要：Redis 可访问 + 控制面已把配额投影到 Redis；subject-secret 必须 ≥32 字节的 Base64。
+# 主体头默认 X-Resilio-Subject —— 只有网关已剥离并重写该头时才安全，直连暴露等于可由调用方伪造。
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+    circuitbreaker:
+      enabled: true
+    shared-quota:
+      enabled: true
+      subject-header: X-Resilio-Subject
+      fail-on-missing-subject: true
+      subject-secret: ${RESILIO_SUBJECT_HMAC:}
+      fallback:
+        permits: 1
+        period: 1s
+        burst: 1
+      rules:
+        # resource 必须与本地准入解析出的资源键一致，否则两段治理各管各的。
+        - resource: demo.request
+          environment: local
+          domain: demo
+          quota-id: demo-request
+          failure-policy: FAIL_CLOSED
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 100
+            period: 1s
+            burst: 20
+      "[demo.mapped]":
+        policy-id: demo-mapped-policy
+        max-concurrent-calls: 8

@@ -1,0 +1,23 @@
+# 真实链路：规则来自 Nacos 中经 Ed25519 签名的快照（由控制面发布）。
+# 启动前需要：
+#   1) 控制面已发布包含 demo.request / demo.mapped / demo.flaky 的策略文档；
+#   2) 应用拿到 Nacos 地址与验签公钥（下面用占位符，按环境覆盖）。
+# 未拿到合法快照时，显式声明的资源会按 fail-on-missing-policy 拒绝，这是预期行为。
+resilio:
+  spring:
+    enabled: true
+    policy-source: signed-snapshot
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+      route-resources:
+        "[/api/demo/mapped/{id}]": demo.mapped
+        "[/api/demo/flaky]": demo.flaky
+    circuitbreaker:
+      enabled: true
+    signed-snapshot:
+      server-addr: ${RESILIO_NACOS_SERVER:127.0.0.1:8848}
+      namespace: ${RESILIO_NACOS_NAMESPACE:resilio-local-integration}
+      data-id: ${RESILIO_SIGNED_DATA_ID:demo-local}
+      group: ${RESILIO_SIGNED_GROUP:DEFAULT_GROUP}
+      public-key: ${RESILIO_SIGNING_PUBLIC_KEY:}

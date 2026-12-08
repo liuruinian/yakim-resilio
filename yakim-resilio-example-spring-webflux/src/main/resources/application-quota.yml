@@ -1,0 +1,30 @@
+# 响应式共享配额：与 MVC 语义一致，但主体由请求头同步取，不用 ThreadLocal。
+# 配额拒绝时先释放本地并发位再返回 429/503，否则并发位会泄漏（历史缺陷，见单测）。
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    reactive:
+      route-resources:
+        "[/api/demo/{id}]": demo.request
+    shared-quota:
+      enabled: true
+      subject-header: X-Resilio-Subject
+      fail-on-missing-subject: true
+      subject-secret: ${RESILIO_SUBJECT_HMAC:}
+      rules:
+        - resource: demo.request
+          environment: local
+          domain: demo
+          quota-id: demo-request
+          failure-policy: FAIL_OPEN
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 100
+            period: 1s
+            burst: 20
