@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
@@ -16,6 +17,9 @@ import org.springframework.http.ResponseEntity;
  * （内核语义已有 96.7% 覆盖率的单测）。
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// 固定 profile：否则父 shell 里残留的 SPRING_PROFILES_ACTIVE（例如 quota-degraded）
+// 会被 surefire JVM 继承，demo.request 被配额拦截器拦下，测试莫名其妙地 400。
+@ActiveProfiles("default")
 class ExampleMvcGovernanceTest {
 
     @Autowired
