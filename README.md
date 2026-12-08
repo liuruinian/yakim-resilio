@@ -52,7 +52,7 @@ mvn -B -ntp -Pcontrol-plane -pl yakim-resilio-example-spring-webflux spring-boot
 |---|---|---|
 | 默认 | properties 策略源、`@Governed`、路由映射、出站熔断 | 无 |
 | `-Dspring-boot.run.profiles=quota` | 共享配额 + 主体头 + 降级头 | Redis、`RESILIO_SUBJECT_HMAC`、控制面已投影配额 |
-| `-Dspring-boot.run.profiles=signed`（仅 MVC） | 签名快照策略源 | Nacos、控制面发布、验签公钥 |
+| `-Dspring-boot.run.profiles=signed`（仅 MVC） | 签名快照策略源 | Nacos、控制面发布、**宿主自行提供的 `SignedPolicyRuntime` Bean**（见下文 6.4） |
 
 `signed` / `quota` 起不来是**预期**：SDK 在缺少有效策略或配额权威时按 `fail-on-missing-policy` 拒绝，不做静默放行。
 
@@ -117,23 +117,259 @@ public Object demo(@PathVariable("id") String id) { ... }
 
 ## 配置参考
 
+### 顶层开关
+
 | 属性 | 默认 | 说明 |
 |---|---|---|
-| `resilio.spring.enabled` | `false` | 总开关 |
-| `resilio.spring.policy-source` | `properties` | `properties` \| `signed-snapshot`，必须显式 |
-| `resilio.spring.fail-on-missing-policy` | `true` | 无有效策略时拒绝 |
-| `resilio.spring.mvc.enabled` | `true` | MVC 拦截器 |
+| `resilio.spring.enabled` | `false` | 总开关；关闭时不注册任何拦截器、异常解析器或过滤器 |
+| `resilio.spring.policy-source` | `properties` | `properties` \| `signed-snapshot`；必须显式 |
+| `resilio.spring.fail-on-missing-policy` | `true` | 声明了治理却无有效策略时拒绝；`false` 则放行并放弃保护 |
+| `resilio.spring.mvc.enabled` | `true` | MVC 拦截器开关（总开关打开后才生效） |
+| `resilio.spring.circuitbreaker.enabled` | `false` | 注册阻塞/响应式 `CircuitBreakerFactory`；**出站阈值只能用代码配置** |
 | `resilio.spring.mvc.route-resources` | 空 | 路由模板 → 资源键 |
-| `resilio.spring.reactive.route-resources` | 空 | WebFlux 只能用模板（拿不到注解） |
+| `resilio.spring.reactive.route-resources` | 空 | WebFlux 专用；只能按模板匹配 |
 | `resilio.spring.gateway.route-resources` | 空 | routeId → 资源键；未列入的路由放行 |
-| `resilio.spring.circuitbreaker.enabled` | `false` | 注册阻塞/响应式 `CircuitBreakerFactory` |
-| `resilio.spring.shared-quota.enabled` | `false` | 开启但无法构建 gate 时启动失败 |
-| `resilio.spring.shared-quota.subject-header` | `X-Resilio-Subject` | 网关必须剥离并重写该头 |
-| `resilio.spring.shared-quota.fail-on-missing-subject` | `true` | 缺主体 → 400 |
-| `resilio.spring.shared-quota.subject-secret` | 空 | Base64，≥32 字节 |
-| `resilio.spring.shared-quota.rules[]` | 空 | 每项含 `resource/environment/domain/quota-id/failure-policy` |
 
-`shared-quota` 的阈值**不在应用配置里**：权威参数存 Redis 配置键，由控制面发布并投影。
+### `policies`（properties 策略源）
+
+键是资源键，必须用方括号转义（Spring 绑定要求）；未配置 `policy-id` 时回退为资源键。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `policy-id` | 空 | 期望策略 ID；`@Governed.policyId` 不一致时拒绝，用于发现配置漂移 |
+| `max-concurrent-calls` | `1` | 并发上限 |
+| `rate-rules[]` | 空 | 多条速率规则按 AND 关系同时满足 |
+| `rate-rules[].policy-id` | 必填 | 速率规则 ID |
+| `rate-rules[].permits` | `1` | 每个 `period` 的许可数 |
+| `rate-rules[].period` | `1s` | 周期（支持 `500ms`/`1s`/`1m`） |
+| `rate-rules[].burst` | `1` | 突发容量；GCRA 下 `burst` 决定可瞬时通过的个数 |
+| `circuit` | 不启用 | 不写则不做熔断判定 |
+| `circuit.window-type` | `COUNT` | `COUNT`（最近 N 次）或 `TIME`（固定宽度时间桶） |
+| `circuit.window-size` | `10` | COUNT 模式为样本数；TIME 模式为桶数 |
+| `circuit.bucket` | `0s` | TIME 模式的桶宽，必须 > 0 |
+| `circuit.min-calls` | `5` | 达到该样本量才计算比例 |
+| `circuit.failure-rate-bps` | `5000` | 失败率阈值，基点：`5000` = 50% |
+| `circuit.slow-call-rate-bps` | `10000` | 慢调用比例阈值，基点 |
+| `circuit.slow-call` | `1s` | 慢调用判定时长 |
+| `circuit.open` | `10s` | 打开保持时长 |
+| `circuit.open-jitter` | `0s` | 打开时长抖动，用于避免同批实例同时半开 |
+| `circuit.half-open-max-calls` | `3` | 半开期试探并发上限 |
+| `circuit.half-open-max` | `30s` | 半开期最长持续时间 |
+
+### `shared-quota`
+
+阈值**不在应用配置里**：权威参数存 Redis 配置键，由控制面发布并投影。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 开启但无法构建 gate（缺 Redis 客户端等）时**启动失败** |
+| `subject-header` | `X-Resilio-Subject` | 主体来源；只有网关已剥离并重写该头时才安全 |
+| `fail-on-missing-subject` | `true` | 缺主体 → 400，不做匿名回落 |
+| `subject-secret` | 空 | Base64，≥32 字节；轮换会让全部主体重新开桶 |
+| `fallback.permits/period/burst` | `1` / `1s` / `1` | 仅 `LOCAL_FALLBACK` 使用，是**每实例**保底速率 |
+| `rules[].resource` | 必填 | 必须与本地准入解析出的资源键一致 |
+| `rules[].environment` | 必填 | 组成配额引用（environment/domain/quota-id） |
+| `rules[].domain` | 必填 | 同上 |
+| `rules[].quota-id` | 必填 | 同上 |
+| `rules[].failure-policy` | 必填 | `FAIL_CLOSED` \| `LOCAL_FALLBACK` \| `FAIL_OPEN`，**无默认值** |
+
+规则用 List 而不是 `Map<资源键,规则>`：资源键常含 `:`，在 `.properties` 里会被当键值分隔符截断。
+
+## 完整配置示例
+
+以下四份 YAML 与仓库里的 demo 文件逐字对应，可直接作为接入模板。
+
+### 6.1 MVC（零外部依赖，对应 `example-spring-mvc/application.yml`）
+
+```yaml
+server:
+  port: 8080
+
+spring:
+  application:
+    name: resilio-example-spring-mvc
+
+resilio:
+  spring:
+    enabled: true                       # 必须显式打开
+    policy-source: properties            # 本地/应急；生产用 signed-snapshot
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+      route-resources:                   # 键是路由模板，不是原始 URI
+        "[/api/demo/mapped/{id}]": demo.mapped
+        "[/api/demo/flaky]": demo.flaky
+    circuitbreaker:
+      enabled: true                      # 出站熔断，阈值在代码里 configure
+    policies:
+      "[demo.request]":                 # 方括号转义资源键
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 1
+            period: 5s
+            burst: 2
+      "[demo.mapped]":
+        policy-id: demo-mapped-policy
+        max-concurrent-calls: 8
+        rate-rules:
+          - policy-id: demo-mapped-rate
+            permits: 100
+            period: 1s
+            burst: 50
+      "[demo.flaky]":                   # 入站熔断：2 次调用失败率 ≥50% 即打开
+        policy-id: demo-flaky-policy
+        max-concurrent-calls: 8
+        circuit:
+          window-type: COUNT
+          window-size: 4
+          min-calls: 2
+          failure-rate-bps: 5000
+          slow-call: 200ms
+          slow-call-rate-bps: 10000
+          open: 60s
+          half-open-max-calls: 1
+          half-open-max: 30s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+  health:
+    redis:
+      enabled: false                     # 不用 Redis 时关掉，否则就绪探针会 DOWN
+```
+
+### 6.2 WebFlux（对应 `example-spring-webflux/application.yml`）
+
+```yaml
+server:
+  port: 8081
+
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    reactive:
+      route-resources:                   # WebFilter 拿不到注解，只能用模板
+        "[/api/demo/{id}]": demo.request
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 1
+            period: 5s
+            burst: 2
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+```
+
+WebFlux 宿主必须显式引入 `yakim-resilio-webflux`；starter 里它是 optional，漏引会报「`@ConditionalOnMissingBean` did not specify a bean」。
+
+### 6.3 共享配额（对应 `application-quota.yml`，需要 Redis）
+
+```yaml
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    mvc:
+      enabled: true
+    shared-quota:
+      enabled: true
+      subject-header: X-Resilio-Subject
+      fail-on-missing-subject: true
+      subject-secret: ${RESILIO_SUBJECT_HMAC:}   # Base64，≥32 字节
+      fallback: { permits: 1, period: 1s, burst: 1 }
+      rules:
+        - resource: demo.request                 # 必须与本地资源键一致
+          environment: local
+          domain: demo
+          quota-id: demo-request
+          failure-policy: FAIL_CLOSED            # 无默认值，必须显式
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules: [{ policy-id: demo-rate, permits: 100, period: 1s, burst: 20 }]
+```
+
+降级演练变体（`application-quota-degraded.yml`）：仅两处不同——`failure-policy: FAIL_OPEN`，并按需把 `spring.data.redis.host/port` 指向不可达地址；同时保持 `management.health.redis.enabled=false`，否则就绪探针永远 DOWN。
+
+不要用索引式环境变量（如 `RESILIO_SPRING_SHAREDQUOTA_RULES_0_FAILUREPOLICY`）覆盖规则字段：它会把整个列表元素替换成只含该字段的新对象，启动报「共享配额规则缺少 resource」。
+
+### 6.4 签名快照（`signed-snapshot`）
+
+```yaml
+resilio:
+  spring:
+    enabled: true
+    policy-source: signed-snapshot        # 只声明来源，不在这里写 Nacos 地址/公钥
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+      route-resources:
+        "[/api/demo/mapped/{id}]": demo.mapped
+```
+
+starter **不提供** `server-addr`/`public-key`/`data-id` 之类的属性。走这条路必须由宿主提供一个 `SignedPolicyRuntime` Bean：
+
+```java
+@Bean
+SignedPolicyRuntime signedPolicyRuntime(RuleDocument.Scope scope,
+                                        Map<String, PublicKey> keys,   // kid -> Ed25519 公钥
+                                        Path lastGoodCache) {
+    return new SignedPolicyRuntime(scope, keys, lastGoodCache,
+            0L /* minimumRevision，不低于注册时要求 */, NanoClock.system());
+}
+```
+
+典型组合是与 `NacosPolicyClient` 一起装配（订阅 DataId、验签、注册/心跳/ACK）。没有该 Bean 时启动失败并提示「需要 SignedPolicyRuntime Bean」——不会静默回落到 properties。
+
+### 6.5 控制面（环境变量，对应 `application.yml`）
+
+```yaml
+spring:
+  datasource:
+    url: ${RESILIO_DB_URL}                 # 无默认值，缺失即启动失败
+    username: ${RESILIO_DB_USERNAME}
+    password: ${RESILIO_DB_PASSWORD}
+  flyway:
+    enabled: false                         # 业务副本禁止自动升级，由 migration Job 执行
+
+server:
+  port: ${RESILIO_PORT:8080}
+
+management:
+  server:
+    port: ${RESILIO_MANAGEMENT_PORT:8081}
+    address: ${RESILIO_MANAGEMENT_ADDRESS:127.0.0.1}   # 默认仅回环
+  endpoints:
+    web:
+      exposure:
+        include: health
+```
+
+进程职责用 `RESILIO_ACTION` 切换：`serve`（默认）/ `migrate` / `bootstrap` / `probe-cluster` / `probe-http`。
+
+### 6.6 配置优先级与常见坑
+
+优先级：代码默认值 → `application.yml` → 环境变量/ConfigMap →（signed 模式）Nacos 签名快照。
+
+- `policies` 的键**必须**写成 `"[demo.request]"`；不转义会被当成嵌套路径解析。
+- `route-resources` 的键是**路由模板**（`/api/demo/{id}`）；写原始 URI 会把高基数路径登记成资源。
+- 适配器是 optional：MVC 随 starter 提供；WebFlux / Gateway / CircuitBreaker / Redis 配额 / rule-nacos 需要显式加依赖。
+- 删掉策略但保留 `@Governed` 声明时，默认 503 `NO_POLICY`，不是放行。
+- 测试里固定 profile（`@ActiveProfiles`），否则父 shell 的 `SPRING_PROFILES_ACTIVE` 会被继承，表现成莫名其妙的 400/429。
 
 ## 行为语义（接入必读）
 

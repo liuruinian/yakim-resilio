@@ -1,8 +1,23 @@
-# 真实链路：规则来自 Nacos 中经 Ed25519 签名的快照（由控制面发布）。
-# 启动前需要：
-#   1) 控制面已发布包含 demo.request / demo.mapped / demo.flaky 的策略文档；
-#   2) 应用拿到 Nacos 地址与验签公钥（下面用占位符，按环境覆盖）。
-# 未拿到合法快照时，显式声明的资源会按 fail-on-missing-policy 拒绝，这是预期行为。
+# 签名快照策略源：规则来自 Nacos 中经 Ed25519 签名的快照，由控制面发布。
+#
+# 重要：starter **不提供** server-addr / public-key / data-id 之类的配置属性。
+# `policy-source=signed-snapshot` 只要求容器里存在一个 SignedPolicyRuntime Bean，由宿主自己装配：
+#
+#   new SignedPolicyRuntime(RuleDocument.Scope scope,
+#                           Map<String, PublicKey> keys,   // kid -> Ed25519 公钥
+#                           Path cache,                    // last-good 落盘位置
+#                           long minimumRevision,          // 不低于注册时的最低 revision
+#                           NanoClock clock)
+#
+# 典型组合是与 NacosPolicyClient 一起装配（订阅 DataId、验签、注册/心跳/ACK）：
+#
+#   new NacosPolicyClient(configService, runtime, scope, podUid, bootId, appToken, controlPlaneUri)
+#
+# 没提供该 Bean 时启动会失败并提示「policy-source=signed-snapshot 需要 SignedPolicyRuntime Bean」，
+# 这是刻意行为：不会静默回落到 properties 或全放行。
+#
+# 为什么 demo 不内置这套装配：它需要控制面发布链路（审批 + 命令哈希 + targetRef）才有意义，
+# 且 Nacos 地址/公钥属于部署期秘密，不适合写进示例配置。
 resilio:
   spring:
     enabled: true
@@ -15,9 +30,3 @@ resilio:
         "[/api/demo/flaky]": demo.flaky
     circuitbreaker:
       enabled: true
-    signed-snapshot:
-      server-addr: ${RESILIO_NACOS_SERVER:127.0.0.1:8848}
-      namespace: ${RESILIO_NACOS_NAMESPACE:resilio-local-integration}
-      data-id: ${RESILIO_SIGNED_DATA_ID:demo-local}
-      group: ${RESILIO_SIGNED_GROUP:DEFAULT_GROUP}
-      public-key: ${RESILIO_SIGNING_PUBLIC_KEY:}
