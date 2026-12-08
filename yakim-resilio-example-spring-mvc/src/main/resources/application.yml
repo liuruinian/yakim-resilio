@@ -63,3 +63,7 @@ management:
     web:
       exposure:
         include: health,metrics
+  health:
+    # 默认 profile 不用 Redis；引入客户端后健康检查会试图连 6379，导致就绪探针长期 DOWN。
+    redis:
+      enabled: false

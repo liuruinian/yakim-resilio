@@ -195,7 +195,7 @@ python scripts/local-integration.py deploy           # 迁移、seed、控制面
 python scripts/local-integration.py verify           # 18 项发布闭环验收
 ```
 
-专项闸门：`redis-gate`（Lua/故障策略/EVALSHA）、`quota-gate`（PG+Redis 投影链）、`cluster-gate`（6 节点槽路由与主从切换）、`http-probe`（集群内真实拦截器 + 降级头）、`quota-clean`（清配额状态键，默认只统计）。
+专项闸门：`redis-gate`（Lua/故障策略/EVALSHA）、`quota-gate`（PG+Redis 投影链）、`cluster-gate`（6 节点槽路由与主从切换）、`http-probe`（集群内真实拦截器 + 降级头）、`demo-gate`（集群内跑两个 Spring demo：准入/拒绝/fallback/降级头）、`quota-clean`（清配额状态键，默认只统计）。
 
 脚本只操作带本项目 label 的资源；`deploy` 要求先过 `middleware-gate`，且拒绝部署比源码旧的 jar。
 

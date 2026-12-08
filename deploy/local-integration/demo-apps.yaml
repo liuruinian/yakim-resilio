@@ -1,0 +1,153 @@
+# 两个 Spring 接入 demo 的集群部署清单（仅本地联调）。
+# 镜像由 scripts/local-integration.py demo-gate 构建并以 ctr 导入各节点，固定本地标签 + Never。
+# 三个工作负载：
+#   1) example-spring-mvc         默认 profile：本地准入 + 路由映射 + 出站熔断
+#   2) example-spring-webflux     默认 profile：响应式准入
+#   3) example-spring-mvc-degraded profile=quota + 指向死端口的 Redis：
+#      验证 FAIL_OPEN 降级放行会在真实 HTTP 响应里带上 X-Resilio-Quota-Degraded
+# 注意：YAML 锚点不能跨 --- 文档引用，因此标签逐处写全。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-spring-mvc
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-mvc
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: resilio-example-spring-mvc }
+  template:
+    metadata:
+      labels:
+        app: resilio-example-spring-mvc
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      containers:
+        - name: app
+          image: yakim-resilio-example-spring-mvc:local-demo
+          imagePullPolicy: Never
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /actuator/health, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: example-spring-mvc
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-mvc
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  selector: { app: resilio-example-spring-mvc }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-spring-webflux
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-webflux
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: resilio-example-spring-webflux }
+  template:
+    metadata:
+      labels:
+        app: resilio-example-spring-webflux
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      containers:
+        - name: app
+          image: yakim-resilio-example-spring-webflux:local-demo
+          imagePullPolicy: Never
+          ports: [{ containerPort: 8081 }]
+          readinessProbe:
+            httpGet: { path: /actuator/health, port: 8081 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: example-spring-webflux
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-webflux
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  selector: { app: resilio-example-spring-webflux }
+  ports: [{ name: http, port: 8081, targetPort: 8081 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-spring-mvc-degraded
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-mvc-degraded
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: resilio-example-spring-mvc-degraded }
+  template:
+    metadata:
+      labels:
+        app: resilio-example-spring-mvc-degraded
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      containers:
+        - name: app
+          image: yakim-resilio-example-spring-mvc:local-demo
+          imagePullPolicy: Never
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SPRING_PROFILES_ACTIVE, value: quota-degraded }
+            # 指向必然拒绝连接的端口：判定层会按 FAIL_OPEN 降级放行，并在响应头标记。
+            - { name: SPRING_DATA_REDIS_HOST, value: 127.0.0.1 }
+            - { name: SPRING_DATA_REDIS_PORT, value: "6399" }
+            - name: RESILIO_SUBJECT_HMAC
+              valueFrom:
+                secretKeyRef: { name: resilio-local-credentials, key: quota-subject-secret }
+          readinessProbe:
+            httpGet: { path: /actuator/health, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: example-spring-mvc-degraded
+  namespace: yakim-resilio-local
+  labels:
+    app: resilio-example-spring-mvc-degraded
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  selector: { app: resilio-example-spring-mvc-degraded }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]

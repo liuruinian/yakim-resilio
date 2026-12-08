@@ -1,0 +1,55 @@
+# 降级演示专用 profile：共享配额指向不可达的 Redis，且规则为 FAIL_OPEN。
+#
+# 为什么单独一个文件而不是用环境变量覆盖 rules[0].failure-policy：
+# 用 RESILIO_SPRING_SHAREDQUOTA_RULES_0_FAILUREPOLICY 这类索引式环境变量，
+# 会把该列表元素整体替换成只含这一个字段的新对象，导致「共享配额规则缺少 resource」启动失败。
+server:
+  port: 8080
+
+spring:
+  application:
+    name: resilio-example-spring-mvc
+
+resilio:
+  spring:
+    enabled: true
+    policy-source: properties
+    fail-on-missing-policy: true
+    mvc:
+      enabled: true
+    circuitbreaker:
+      enabled: true
+    shared-quota:
+      enabled: true
+      subject-header: X-Resilio-Subject
+      fail-on-missing-subject: true
+      subject-secret: ${RESILIO_SUBJECT_HMAC:}
+      fallback:
+        permits: 1
+        period: 1s
+        burst: 1
+      rules:
+        - resource: demo.request
+          environment: local
+          domain: demo
+          quota-id: demo-request
+          failure-policy: FAIL_OPEN
+    policies:
+      "[demo.request]":
+        policy-id: demo-policy
+        max-concurrent-calls: 4
+        rate-rules:
+          - policy-id: demo-rate
+            permits: 100
+            period: 1s
+            burst: 20
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+  health:
+    # Redis 是故意不可达的；健康检查若包含 Redis，就绪探针会永远 DOWN，无法验证降级头。
+    redis:
+      enabled: false

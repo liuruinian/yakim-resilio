@@ -5,6 +5,12 @@
 !yakim-resilio-example-local/
 !yakim-resilio-example-local/target/
 !yakim-resilio-example-local/target/yakim-resilio-example-local-0.1.0-SNAPSHOT.jar
+!yakim-resilio-example-spring-mvc/
+!yakim-resilio-example-spring-mvc/target/
+!yakim-resilio-example-spring-mvc/target/yakim-resilio-example-spring-mvc-0.1.0-SNAPSHOT.jar
+!yakim-resilio-example-spring-webflux/
+!yakim-resilio-example-spring-webflux/target/
+!yakim-resilio-example-spring-webflux/target/yakim-resilio-example-spring-webflux-0.1.0-SNAPSHOT.jar
 !deploy/
 !deploy/local-integration/
 !deploy/local-integration/Dockerfile

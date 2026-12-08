@@ -36,6 +36,15 @@
             <groupId>com.yakim.middleware.resilio</groupId>
             <artifactId>yakim-resilio-spring-cloud-circuitbreaker</artifactId>
         </dependency>
+        <!-- 共享配额演示（profile=quota）需要 Redis 引擎与客户端；不用配额可以不引。 -->
+        <dependency>
+            <groupId>com.yakim.middleware.resilio</groupId>
+            <artifactId>yakim-resilio-redis</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>

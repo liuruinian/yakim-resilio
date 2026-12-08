@@ -744,6 +744,104 @@ def deploy():
     print("真实控制面和 SDK 双副本已就绪；发布闭环仍需执行验收。", flush=True)
 
 
+DEMO_APPS = (
+    ("yakim-resilio-example-spring-mvc", "yakim-resilio-example-spring-mvc:local-demo", "example-spring-mvc"),
+    ("yakim-resilio-example-spring-webflux", "yakim-resilio-example-spring-webflux:local-demo", "example-spring-webflux"),
+)
+
+
+def demo_gate():
+    """在真实 K8s 里跑两个 Spring 接入 demo，并验证配额降级头。
+
+    与本地单测的分工：单测证明“装配正确”，这里证明“在真实网络与容器里也正确”——
+    包括 429 的 Retry-After、出站 fallback、以及配额权威不可用时的响应头。
+    """
+    import urllib.error
+    import urllib.request
+
+    preflight()
+    for module, tag, _ in DEMO_APPS:
+        jar = ROOT / module / "target" / f"{module}-0.1.0-SNAPSHOT.jar"
+        if not jar.exists():
+            raise RuntimeError(f"缺少 {jar.name}，请先 mvn -Pcontrol-plane package")
+        run(["docker", "build", "--pull=false", "-f", str(ROOT / "deploy/local-integration/Dockerfile"),
+             "--build-arg", f"JAR_FILE={module}/target/{jar.name}", "-t", tag, str(ROOT)],
+            timeout=900)
+    load_images(images=[tag for _, tag, _ in DEMO_APPS], report_name="demo-images")
+
+    kube("apply", "-f", str(ROOT / "deploy/local-integration/demo-apps.yaml"))
+    kube("rollout", "restart", "deployment/example-spring-mvc",
+         "deployment/example-spring-webflux", "deployment/example-spring-mvc-degraded")
+    for name in ("example-spring-mvc", "example-spring-webflux", "example-spring-mvc-degraded"):
+        kube("rollout", "status", f"deployment/{name}", "--timeout=240s", timeout=260)
+
+    def fetch(url, headers=None):
+        request = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, dict(response.headers), response.read().decode()
+        except urllib.error.HTTPError as failure:
+            return failure.code, dict(failure.headers), failure.read().decode()
+
+    evidence = {}
+    with forwarding("example-spring-mvc", ["18081:8080"]):
+        base = "http://127.0.0.1:18081/api/demo"
+        first = fetch(f"{base}/a")[0]
+        second = fetch(f"{base}/b")[0]
+        limited_status, limited_headers, limited_body = fetch(f"{base}/c")
+        mapped = fetch(f"{base}/mapped/7")[0]
+        untouched = fetch(f"{base}/public/ping")[0]
+        # 出站熔断：下游抛错应返回 fallback，而不是 500。
+        outbound_status, _, outbound_body = fetch(f"{base}/outbound?fail=true")
+        evidence["mvc"] = {"allowed": [first, second], "limited": limited_status,
+                           "retryAfter": limited_headers.get("Retry-After"),
+                           "limitedBody": limited_body.strip(),
+                           "mapped": mapped, "untouched": untouched,
+                           "outbound": outbound_status, "outboundBody": outbound_body.strip()}
+
+    with forwarding("example-spring-webflux", ["18082:8081"]):
+        base = "http://127.0.0.1:18082/api/demo"
+        flux = [fetch(f"{base}/a")[0], fetch(f"{base}/b")[0]]
+        flux_limited = fetch(f"{base}/c")[0]
+        evidence["webflux"] = {"allowed": flux, "limited": flux_limited,
+                              "untouched": fetch("http://127.0.0.1:18082/public/ping")[0]}
+
+    with forwarding("example-spring-mvc-degraded", ["18083:8080"]):
+        status, headers, _ = fetch("http://127.0.0.1:18083/api/demo/x",
+                                   {"X-Resilio-Subject": "alice"})
+        missing = fetch("http://127.0.0.1:18083/api/demo/x")[0]
+        # 降级不仅要写响应头，还要能在指标里看到——否则告警无从建。
+        metric = fetch("http://127.0.0.1:18083/actuator/metrics/resilio.shared.quota.degraded")
+        evidence["degraded"] = {"status": status,
+                                "header": headers.get("X-Resilio-Quota-Degraded"),
+                                "missingSubject": missing,
+                                "metricStatus": metric[0],
+                                "metricBody": metric[2].strip()[:200]}
+
+    checks = {
+        "mvc_burst": evidence["mvc"]["allowed"] == [200, 200] and evidence["mvc"]["limited"] == 429
+                     and evidence["mvc"]["retryAfter"] is not None
+                     and "RATE_LIMITED" in evidence["mvc"]["limitedBody"],
+        "mvc_mapping": evidence["mvc"]["mapped"] == 200 and evidence["mvc"]["untouched"] == 200,
+        "mvc_outbound": evidence["mvc"]["outbound"] == 200
+                         and "fallback" in evidence["mvc"]["outboundBody"],
+        "flux_burst": evidence["webflux"]["allowed"] == [200, 200]
+                      and evidence["webflux"]["limited"] == 429,
+        "flux_untouched": evidence["webflux"]["untouched"] == 200,
+        "degraded_header": evidence["degraded"]["status"] == 200
+                           and evidence["degraded"]["header"] == "FAIL_OPEN",
+        "degraded_subject": evidence["degraded"]["missingSubject"] == 400,
+        "degraded_metric": evidence["degraded"]["metricStatus"] == 200
+                           and '"value":1' in evidence["degraded"]["metricBody"].replace(" ", ""),
+    }
+    report("demo-gate", {"checks": checks, "evidence": evidence})
+    failed = [name for name, ok in checks.items() if not ok]
+    print(json.dumps(evidence, ensure_ascii=False, indent=2))
+    if failed:
+        raise SystemExit(f"demo 集群验收失败: {failed}")
+    print("DEMO_GATE_OK 真实集群：MVC/WebFlux 准入与拒绝、出站 fallback、配额降级头均符合预期。", flush=True)
+
+
 def assert_forwarded_for_contract():
     """X-Forwarded-For 信任的部署期校验。
 
@@ -767,7 +865,7 @@ def assert_forwarded_for_contract():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
-                                          "cluster-gate", "http-probe", "quota-clean",
+                                          "cluster-gate", "http-probe", "quota-clean", "demo-gate",
                                           "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
@@ -776,6 +874,7 @@ def main():
         {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
          "redis-gate": redis_gate, "cluster-gate": cluster_gate, "http-probe": http_probe,
          "quota-clean": quota_clean,
+         "demo-gate": demo_gate,
          "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 
