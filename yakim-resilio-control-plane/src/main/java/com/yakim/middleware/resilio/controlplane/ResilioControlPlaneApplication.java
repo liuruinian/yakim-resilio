@@ -23,6 +23,11 @@ public class ResilioControlPlaneApplication {
             probe.run(args).close();
             return;
         }
+        if (action.equals("probe-http")) {
+            // HTTP 探针需要真实 Servlet 栈；ApplicationRunner 在服务监听后自打一次请求。
+            new SpringApplication(ResilioControlPlaneApplication.class).run(args).close();
+            return;
+        }
         if (!action.equals("serve") && !action.equals("bootstrap")) throw new IllegalArgumentException("未知启动模式");
         var application = new SpringApplication(ResilioControlPlaneApplication.class);
         if (action.equals("bootstrap")) application.setWebApplicationType(WebApplicationType.NONE);

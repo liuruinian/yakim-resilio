@@ -29,6 +29,12 @@
             <groupId>com.yakim.middleware.resilio</groupId>
             <artifactId>yakim-resilio-redis</artifactId>
         </dependency>
+        <!-- HTTP 探针要用真实的 SharedQuotaInterceptor（降级响应头的实际出口），
+             避免探针自己写头——那只能证明探针，不能证明适配器。 -->
+        <dependency>
+            <groupId>com.yakim.middleware.resilio</groupId>
+            <artifactId>yakim-resilio-spring</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>

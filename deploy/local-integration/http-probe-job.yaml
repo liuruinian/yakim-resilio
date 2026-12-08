@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: resilio-http-probe-BUILD_ID
+  namespace: yakim-resilio-local
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: http-probe
+          image: yakim-resilio-control-plane:local
+          imagePullPolicy: Never
+          # 与业务副本同一套配置：探针要在真实配置下起 Servlet 栈。
+          envFrom:
+            - configMapRef: { name: resilio-local-settings }
+            - secretRef: { name: resilio-control-secrets }
+          env:
+            - name: RESILIO_ACTION
+              value: probe-http
+            - name: RESILIO_PROBE_HTTP
+              value: "true"
+            # 指向必然拒绝连接的地址：复现「共享配额权威不可用」这个真实故障形态。
+            - name: RESILIO_PROBE_DEAD_REDIS
+              value: 127.0.0.1:6399
+            - name: RESILIO_PROBE_SUBJECT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: resilio-control-secrets
+                  key: RESILIO_SHARED_QUOTA_SUBJECT_SECRET
+          resources:
+            requests: { cpu: 300m, memory: 512Mi }
+            limits: { cpu: '2', memory: 1Gi }

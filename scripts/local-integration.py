@@ -526,6 +526,34 @@ def cluster_gate():
     print(f"真实 Redis Cluster 通过：hash tag slot={slot}，{replica_pod} 主从切换后读写正常。")
 
 
+def http_probe():
+    """集群内 HTTP 探针：真实 SharedQuotaInterceptor + 权威不可用，断言降级响应头。
+
+    这是「降级可观测」最后一块证据：事件与响应头的出口是适配器而不是探针自己的代码，
+    所以探针只负责发起请求与断言，不插手头的写入。
+    """
+    preflight()
+    jar = ROOT / "yakim-resilio-control-plane/target/yakim-resilio-control-plane-0.1.0-SNAPSHOT.jar"
+    if not jar.exists():
+        raise RuntimeError("请先运行 mvn -Pcontrol-plane package，HTTP 探针需要控制面 jar")
+    digest = hashlib.sha256(jar.read_bytes()).hexdigest()[:12]
+    image = f"yakim-resilio-control-plane:local-{digest}"
+    run(["docker", "build", "--pull=false",
+         "-f", str(ROOT / "deploy/local-integration/Dockerfile"),
+         "--build-arg", f"JAR_FILE=yakim-resilio-control-plane/target/{jar.name}",
+         "-t", image, str(ROOT)], timeout=300)
+    load_images((image,), "images-http-probe")
+    job = f"resilio-http-probe-{digest}"
+    kube("delete", "job", job, "--ignore-not-found")
+    apply_job("http-probe-job.yaml", image, digest)
+    logs = kube("logs", f"job/{job}").decode("utf-8", "replace")
+    if "HTTP_PROBE_OK" not in logs:
+        raise RuntimeError("HTTP 探针未输出 HTTP_PROBE_OK：" + logs[-2000:])
+    report("http-probe", {"servletDegradedHeader": "passed", "policy": "FAIL_OPEN",
+                          "authority": "unreachable"})
+    print("HTTP 探针通过：权威不可用时响应携带 X-Resilio-Quota-Degraded=FAIL_OPEN。")
+
+
 def quota_gate():
     """真实 PG + Redis 上的共享配额闸门：迁移 DDL、UPSERT 递增 epoch、投影与 Lua 判定。"""
     preflight()
@@ -614,6 +642,7 @@ def apply_job(file, image, build_id):
     manifest = manifest.replace("BUILD_ID", build_id).replace("yakim-resilio-control-plane:local", image)
     name = (("resilio-migrate-" if file.startswith("migration")
              else "resilio-cluster-probe-" if file.startswith("cluster-probe")
+             else "resilio-http-probe-" if file.startswith("http-probe")
              else "resilio-bootstrap-") + build_id)
     existing = kube("get", "job", name, "--ignore-not-found", "-o", "json")
     if existing.strip():
@@ -692,14 +721,14 @@ def deploy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
-                                          "cluster-gate",
+                                          "cluster-gate", "http-probe",
                                           "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
         subprocess.run([sys.executable, str(ROOT / "scripts/verify-local-integration.py")], check=True)
     else:
         {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
-         "redis-gate": redis_gate, "cluster-gate": cluster_gate,
+         "redis-gate": redis_gate, "cluster-gate": cluster_gate, "http-probe": http_probe,
          "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 
