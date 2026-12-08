@@ -77,6 +77,82 @@ spec:
       targetPort: 6379
 """
 
+# 真实 Redis Cluster：6 个节点（3 主 3 从）。
+# 用 hostname 通告：Pod IP 在 kind 里不稳定，hostname 由 headless Service 保证可解析；
+# cluster-preferred-endpoint-type hostname 让 CLUSTER SLOTS/NODES 返回主机名而不是 IP。
+REDIS_CLUSTER_MANIFEST = f"""
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-cluster
+  namespace: {NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  clusterIP: None
+  selector:
+    app: redis-cluster
+  ports:
+    - name: client
+      port: 6379
+    - name: bus
+      port: 16379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-cluster
+  namespace: {NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: yakim-resilio
+    resilio.yakim.io/environment: local-integration
+spec:
+  serviceName: redis-cluster
+  replicas: 6
+  selector:
+    matchLabels:
+      app: redis-cluster
+  template:
+    metadata:
+      labels:
+        app: redis-cluster
+        app.kubernetes.io/part-of: yakim-resilio
+        resilio.yakim.io/environment: local-integration
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - >-
+              exec redis-server
+              --cluster-enabled yes
+              --cluster-config-file /data/nodes.conf
+              --cluster-node-timeout 5000
+              --appendonly no --save ""
+              --cluster-announce-hostname "$(POD_NAME).redis-cluster"
+              --cluster-preferred-endpoint-type hostname
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 6379
+            - containerPort: 16379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "-p", "6379", "ping"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          resources:
+            requests: {{cpu: 50m, memory: 64Mi}}
+            limits: {{cpu: 500m, memory: 128Mi}}
+"""
+
 
 def run(args, data=None, timeout=120):
     result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -360,6 +436,76 @@ def redis_gate():
     print("真实 Redis 上的 Lua GCRA、epoch CAS、三种故障策略与并发原子性闸门全部通过。")
 
 
+def cluster_gate():
+    """真实 Redis Cluster：槽路由 + hash tag 单 slot + 主从切换演练。
+
+    说明：集群通告的是集群内主机名，Windows 宿主机上的 JVM 无法直连各节点，
+    所以演练用集群内 redis-cli 完成；Java 客户端对 Cluster 的连通性不在此处证明。
+    """
+    preflight()
+    kube("apply", "-f", "-", data=REDIS_CLUSTER_MANIFEST.encode())
+    load_images(("redis:7.4-alpine",), "images-redis")
+    kube("rollout", "status", "statefulset/redis-cluster", "--timeout=300s", timeout=330)
+
+    def cli(pod, *args):
+        return kube("exec", pod, "--", "redis-cli", "-p", "6379", *args).decode().strip()
+
+    def state_ok():
+        return "cluster_state:ok" in cli("redis-cluster-0", "cluster", "info")
+
+    if not state_ok():
+        hosts = [f"redis-cluster-{i}.redis-cluster:6379" for i in range(6)]
+        kube("exec", "redis-cluster-0", "--", "redis-cli", "--cluster", "create", *hosts,
+             "--cluster-replicas", "1", "--cluster-yes", timeout=300)
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline and not state_ok():
+            time.sleep(3)
+        if not state_ok():
+            raise RuntimeError("Redis Cluster 未能进入 cluster_state:ok")
+
+    # 1) 槽路由 + hash tag：同一个 tag 的键落在同一个 slot，可在任意节点读写
+    key = "{resilio:q:clustergate}:cfg"
+    kube("exec", "redis-cluster-2", "--", "redis-cli", "-c", "set", key, "v1")
+    read = kube("exec", "redis-cluster-4", "--", "redis-cli", "-c", "get", key).decode().strip()
+    if read != "v1":
+        raise RuntimeError(f"Cluster 槽路由失败：跨节点读回 {read!r}")
+    slot = kube("exec", "redis-cluster-0", "--", "redis-cli", "-c",
+                "cluster", "keyslot", key).decode().strip()
+
+    # 2) 主从切换：找一个是从节点的 Pod，触发协调式故障转移
+    replica_pod = None
+    for i in range(6):
+        pod = f"redis-cluster-{i}"
+        role = cli(pod, "info", "replication")
+        if "role:slave" in role:
+            replica_pod = pod
+            break
+    if replica_pod is None:
+        raise RuntimeError("未找到从节点，无法演练主从切换")
+    cli(replica_pod, "cluster", "failover")
+
+    deadline = time.monotonic() + 120
+    promoted = False
+    while time.monotonic() < deadline:
+        if "role:master" in cli(replica_pod, "info", "replication") and state_ok():
+            promoted = True
+            break
+        time.sleep(2)
+    if not promoted:
+        raise RuntimeError(f"{replica_pod} 未被提升为 master，或集群未恢复 ok")
+
+    # 3) 切换后读写仍然可用（-c 跟随 MOVED）
+    kube("exec", "redis-cluster-1", "--", "redis-cli", "-c", "set", key, "v2")
+    after = kube("exec", "redis-cluster-3", "--", "redis-cli", "-c", "get", key).decode().strip()
+    if after != "v2":
+        raise RuntimeError(f"切换后读写失败：读回 {after!r}")
+
+    report("cluster-gate", {"clusterState": "ok", "slotRouting": "passed",
+                            "hashTagSlot": slot, "failover": "passed",
+                            "promotedPod": replica_pod, "postFailoverWrites": "passed"})
+    print(f"真实 Redis Cluster 通过：hash tag slot={slot}，{replica_pod} 主从切换后读写正常。")
+
+
 def quota_gate():
     """真实 PG + Redis 上的共享配额闸门：迁移 DDL、UPSERT 递增 epoch、投影与 Lua 判定。"""
     preflight()
@@ -524,13 +670,15 @@ def deploy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
+                                          "cluster-gate",
                                           "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
         subprocess.run([sys.executable, str(ROOT / "scripts/verify-local-integration.py")], check=True)
     else:
         {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
-         "redis-gate": redis_gate, "quota-gate": quota_gate, "deploy": deploy}[args.action]()
+         "redis-gate": redis_gate, "cluster-gate": cluster_gate,
+         "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 
 if __name__ == "__main__":
