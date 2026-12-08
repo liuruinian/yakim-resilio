@@ -252,6 +252,26 @@ class SharedQuotaRedisIT {
         return dead;
     }
 
+    /**
+     * 脚本复用：Spring Data 首次 EVAL 后通过 EVALSHA 复用已加载脚本，
+     * 失败时才回退 EVAL（NOSCRIPT）。这里用 commandstats 证明复用真的发生。
+     */
+    @Test
+    void luaScriptIsReusedThroughEvalsha() {
+        SharedQuotaRef ref = freshRef();
+        var guard = blockingGuard(QuotaFailurePolicy.FAIL_CLOSED, null);
+        guard.publish(ref, config(1, 5, 1_000_000, 3), -1);
+        guard.decide(ref, "alice");
+
+        Object raw = template.execute((org.springframework.data.redis.core.RedisCallback<Object>) c ->
+                c.execute("INFO",
+                        "commandstats".getBytes(StandardCharsets.UTF_8)));
+        String stats = raw instanceof byte[] bytes
+                ? new String(bytes, StandardCharsets.UTF_8) : String.valueOf(raw);
+        assertTrue(stats.contains("cmdstat_evalsha"),
+                "Spring Data 应通过 EVALSHA 复用已加载脚本，实际 commandstats=" + stats);
+    }
+
     @Test
     void reactivePathSharesTheSameSemantics() {
         SharedQuotaRef ref = freshRef();

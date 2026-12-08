@@ -554,6 +554,27 @@ def http_probe():
     print("HTTP 探针通过：权威不可用时响应携带 X-Resilio-Quota-Degraded=FAIL_OPEN。")
 
 
+def quota_clean():
+    """清理共享配额状态键（改算法/改身份后的迁移工具）。
+
+    默认只统计不删除：这类操作会丢掉 GCRA 债务与缓存配置，必须显式确认。
+    删除时设 RESILIO_CLEAN_APPLY=true 重跑。只动 {resilio:q:* 前缀，
+    不碰 satoken:* 会话或其它键。
+    """
+    preflight()
+    apply = os.environ.get("RESILIO_CLEAN_APPLY", "false").strip().lower() == "true"
+    keys = kube("exec", "deploy/quota-redis", "--", "sh", "-c",
+                "redis-cli --scan --pattern '*resilio:q:*'").decode().split()
+    if not apply:
+        report("quota-clean", {"matched": len(keys), "deleted": 0, "apply": False})
+        print(f"只统计：匹配 {len(keys)} 个配额键；确认删除请设 RESILIO_CLEAN_APPLY=true 重跑。")
+        return
+    for start in range(0, len(keys), 100):
+        kube("exec", "deploy/quota-redis", "--", "redis-cli", "del", *keys[start:start + 100])
+    report("quota-clean", {"matched": len(keys), "deleted": len(keys), "apply": True})
+    print(f"已删除 {len(keys)} 个共享配额状态键。")
+
+
 def quota_gate():
     """真实 PG + Redis 上的共享配额闸门：迁移 DDL、UPSERT 递增 epoch、投影与 Lua 判定。"""
     preflight()
@@ -721,7 +742,7 @@ def deploy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
-                                          "cluster-gate", "http-probe",
+                                          "cluster-gate", "http-probe", "quota-clean",
                                           "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
@@ -729,6 +750,7 @@ def main():
     else:
         {"preflight": preflight, "middleware": middleware, "middleware-gate": middleware_gate,
          "redis-gate": redis_gate, "cluster-gate": cluster_gate, "http-probe": http_probe,
+         "quota-clean": quota_clean,
          "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 
