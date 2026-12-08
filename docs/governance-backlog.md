@@ -62,6 +62,10 @@
 默认仍为 `false`（按 remoteAddr 计频）。开启信任时**入口代理必须覆写而非追加**该头；
 若代理只是追加，右向左算法能挡住内层伪造，但最左值仍可能是客户端自填内容。
 
+**演示陷阱（真踩到过）**：用 `kubectl set env deployment/control-plane KEY=...` 临时注入的覆盖项，
+`kubectl apply -f control-plane.yaml` **不会**删掉它（apply 只清理「上次 apply 有、本次没有」的字段）。
+于是改回 ConfigMap 后新 Pod 仍然 CrashLoop。正确收尾是先 `set env KEY-` 显式移除，再 deploy 收敛。
+
 ## 结论
 
 方案文档规划的全部批次、以及历次遗留的高/中优先级事项均已完成并有真机证据。
