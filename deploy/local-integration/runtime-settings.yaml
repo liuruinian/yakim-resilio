@@ -19,6 +19,11 @@ data:
   # 引导管理员用户名与角色；密码只来自 Secret，不写在这里。
   RESILIO_CONSOLE_ADMIN_USERNAME: admin
   RESILIO_CONSOLE_ADMIN_ROLES: development-admin
+  # 客户端地址：默认不信 X-Forwarded-For（按 remoteAddr 计频）。
+  # 生产置于可信 Ingress 之后时改为 true 并列出代理；开着却不列代理会拒绝启动，
+  # 且 deploy 会在 Service 非 ClusterIP 时直接中断。
+  RESILIO_SECURITY_TRUST_FORWARDED_FOR: "false"
+  RESILIO_SECURITY_TRUSTED_PROXIES: ""
   # 未列出的 action 一律拒绝，所以 session:login 必须显式列出，否则登不进去。
   RESILIO_SECURITY_ACTIONS: >-
     session:login,release:write,release:read,quota:write,quota:read,

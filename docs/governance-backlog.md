@@ -44,6 +44,24 @@
 **不做原因**：本机没有可用的 OIDC issuer。控制面已支持 OIDC 验签路径并有测试 IdP 覆盖
 （真 RSA + JWKS），生产接入属于部署决策，不是代码缺口。
 
+## X-Forwarded-For 信任的部署契约
+
+登录限速的 IP 维度依赖客户端地址；地址解析在**配置层**与**部署层**各有一道闸：
+
+| 闸门 | 位置 | 行为 |
+|---|---|---|
+| 配置闸 | `ClientIpResolver` 构造器 | `trust-forwarded-for=true` 而未列 `trusted-proxies` → 抛错，**上下文启动失败**（实测 Pod CrashLoopBackOff，日志含「拒绝启动」） |
+| 部署闸 | `scripts/local-integration.py:assert_forwarded_for_contract` | 开启信任且 `svc/control-plane` 类型不是 ClusterIP → `SystemExit`，阻止绕过代理直连 |
+
+解析算法不是「取第一段」：开启信任时从右向左跳过可信代理，取第一个不可信跳点；全链可信时取最左。
+两个实测过的状态：
+
+- `true` + `trusted-proxies=127.0.0.1` + ClusterIP → 启动日志「信任已开启，可信代理=[127.0.0.1]」，deploy 输出「部署契约满足」
+- `true` + 空代理 → 新 Pod CrashLoopBackOff，旧副本继续服务（滚动更新语义）
+
+默认仍为 `false`（按 remoteAddr 计频）。开启信任时**入口代理必须覆写而非追加**该头；
+若代理只是追加，右向左算法能挡住内层伪造，但最左值仍可能是客户端自填内容。
+
 ## 结论
 
 方案文档规划的全部批次、以及历次遗留的高/中优先级事项均已完成并有真机证据。

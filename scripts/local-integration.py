@@ -739,8 +739,29 @@ def deploy():
     kube("rollout", "restart", "statefulset/sdk-example")
     kube("rollout", "status", "deployment/control-plane", "--timeout=300s", timeout=330)
     kube("rollout", "status", "statefulset/sdk-example", "--timeout=300s", timeout=330)
+    assert_forwarded_for_contract()
     report("deployment", {"images": images, "namespace": NAMESPACE, "controlPlaneReplicas": 2, "sdkReplicas": 2})
     print("真实控制面和 SDK 双副本已就绪；发布闭环仍需执行验收。", flush=True)
+
+
+def assert_forwarded_for_contract():
+    """X-Forwarded-For 信任的部署期校验。
+
+    开启信任时，控制面必须只能经可信入口访问（ClusterIP + Ingress）；若 Service
+    本身是 NodePort/LoadBalancer，客户端可绕过代理直连并伪造该头，IP 限速等于形同虚设。
+    """
+    trust = kube("get", "configmap", "resilio-local-settings", "-o",
+                 "jsonpath={.data.RESILIO_SECURITY_TRUST_FORWARDED_FOR}").decode().strip()
+    if trust.lower() != "true":
+        print("X-Forwarded-For 信任关闭：跳过服务类型校验。", flush=True)
+        return
+    service_type = kube("get", "svc", "control-plane", "-o",
+                        "jsonpath={.spec.type}").decode().strip() or "ClusterIP"
+    if service_type != "ClusterIP":
+        raise SystemExit(
+            f"控制面 Service 类型为 {service_type} 且开启了 X-Forwarded-For 信任："
+            "直连客户端可伪造真实 IP 绕过登录限速，必须先改为 ClusterIP 并只经可信 Ingress 暴露。")
+    print("X-Forwarded-For 信任已开启，且控制面为 ClusterIP：部署契约满足。", flush=True)
 
 
 def main():

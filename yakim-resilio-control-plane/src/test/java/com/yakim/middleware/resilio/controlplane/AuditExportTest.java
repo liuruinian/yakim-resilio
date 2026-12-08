@@ -97,6 +97,11 @@ class AuditExportTest {
         }
 
         @Override
+        public void recordTarget(String actor, String action, String result, String reason, String target) {
+            throw new UnsupportedOperationException("导出不应该写审计");
+        }
+
+        @Override
         public List<Map<String, Object>> exportSince(Instant since, Instant until, int limit) {
             this.since = since;
             this.until = until;
