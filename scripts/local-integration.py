@@ -500,9 +500,29 @@ def cluster_gate():
     if after != "v2":
         raise RuntimeError(f"切换后读写失败：读回 {after!r}")
 
+    # 4) Java 客户端侧：集群内跑真实探针，证明 Lettuce + Lua 在槽路由下成立。
+    #    宿主机 JVM 连不进 Cluster（通告的是集群内主机名），所以必须用 Job。
+    jar = ROOT / "yakim-resilio-control-plane/target/yakim-resilio-control-plane-0.1.0-SNAPSHOT.jar"
+    if not jar.exists():
+        raise RuntimeError("请先运行 mvn -Pcontrol-plane package，集群探针需要控制面 jar")
+    digest = hashlib.sha256(jar.read_bytes()).hexdigest()[:12]
+    image = f"yakim-resilio-control-plane:local-{digest}"
+    run(["docker", "build", "--pull=false",
+         "-f", str(ROOT / "deploy/local-integration/Dockerfile"),
+         "--build-arg", f"JAR_FILE=yakim-resilio-control-plane/target/{jar.name}",
+         "-t", image, str(ROOT)], timeout=300)
+    load_images((image,), "images-cluster-probe")
+    probe_job = f"resilio-cluster-probe-{digest}"
+    kube("delete", "job", probe_job, "--ignore-not-found")
+    apply_job("cluster-probe-job.yaml", image, digest)
+    logs = kube("logs", f"job/{probe_job}").decode("utf-8", "replace")
+    if "CLUSTER_PROBE_OK" not in logs:
+        raise RuntimeError("集群探针未输出 CLUSTER_PROBE_OK：" + logs[-1500:])
+
     report("cluster-gate", {"clusterState": "ok", "slotRouting": "passed",
                             "hashTagSlot": slot, "failover": "passed",
-                            "promotedPod": replica_pod, "postFailoverWrites": "passed"})
+                            "promotedPod": replica_pod, "postFailoverWrites": "passed",
+                            "javaClientProbe": "passed"})
     print(f"真实 Redis Cluster 通过：hash tag slot={slot}，{replica_pod} 主从切换后读写正常。")
 
 
@@ -592,7 +612,9 @@ def pg_sql(sql):
 def apply_job(file, image, build_id):
     manifest = (ROOT / "deploy/local-integration" / file).read_text(encoding="utf-8")
     manifest = manifest.replace("BUILD_ID", build_id).replace("yakim-resilio-control-plane:local", image)
-    name = ("resilio-migrate-" if file.startswith("migration") else "resilio-bootstrap-") + build_id
+    name = (("resilio-migrate-" if file.startswith("migration")
+             else "resilio-cluster-probe-" if file.startswith("cluster-probe")
+             else "resilio-bootstrap-") + build_id)
     existing = kube("get", "job", name, "--ignore-not-found", "-o", "json")
     if existing.strip():
         owned(json.loads(existing))

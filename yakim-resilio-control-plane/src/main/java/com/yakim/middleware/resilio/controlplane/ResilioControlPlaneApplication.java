@@ -16,6 +16,13 @@ public class ResilioControlPlaneApplication {
             MigrationJob.run();
             return;
         }
+        if (action.equals("probe-cluster")) {
+            // 集群内探针：不需要 Web，跑完即退出；探针 bean 由 RESILIO_PROBE_CLUSTER=true 激活。
+            var probe = new SpringApplication(ResilioControlPlaneApplication.class);
+            probe.setWebApplicationType(WebApplicationType.NONE);
+            probe.run(args).close();
+            return;
+        }
         if (!action.equals("serve") && !action.equals("bootstrap")) throw new IllegalArgumentException("未知启动模式");
         var application = new SpringApplication(ResilioControlPlaneApplication.class);
         if (action.equals("bootstrap")) application.setWebApplicationType(WebApplicationType.NONE);
