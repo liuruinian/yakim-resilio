@@ -31,6 +31,11 @@
             <groupId>com.yakim.middleware.resilio</groupId>
             <artifactId>yakim-resilio-spring-boot-starter</artifactId>
         </dependency>
+        <!-- signed profile 需要：签名验签运行时 + Nacos 订阅客户端。 -->
+        <dependency>
+            <groupId>com.yakim.middleware.resilio</groupId>
+            <artifactId>yakim-resilio-rule-nacos</artifactId>
+        </dependency>
         <!-- 出站熔断适配器与 WebFlux 一样是 optional 依赖，宿主用到才引入。 -->
         <dependency>
             <groupId>com.yakim.middleware.resilio</groupId>

@@ -52,7 +52,7 @@ mvn -B -ntp -Pcontrol-plane -pl yakim-resilio-example-spring-webflux spring-boot
 |---|---|---|
 | 默认 | properties 策略源、`@Governed`、路由映射、出站熔断 | 无 |
 | `-Dspring-boot.run.profiles=quota` | 共享配额 + 主体头 + 降级头 | Redis、`RESILIO_SUBJECT_HMAC`、控制面已投影配额 |
-| `-Dspring-boot.run.profiles=signed`（仅 MVC） | 签名快照策略源 | Nacos、控制面发布、**宿主自行提供的 `SignedPolicyRuntime` Bean**（见下文 6.4） |
+| `-Dspring-boot.run.profiles=signed`（仅 MVC） | 签名快照策略源（真实 Nacos 链路） | Nacos（**8848 + 9848 gRPC**）、控制面、`SignedPolicyRuntime`（demo 已内置装配，见 6.4） |
 
 `signed` / `quota` 起不来是**预期**：SDK 在缺少有效策略或配额权威时按 `fail-on-missing-policy` 拒绝，不做静默放行。
 
@@ -93,7 +93,7 @@ resilio:
         rate-rules:
           - policy-id: demo-rate
             permits: 1
-            period: 5s
+            period: 60s
             burst: 2
         circuit:                   # 可选；不写则不启用熔断
           window-type: COUNT
@@ -208,7 +208,7 @@ resilio:
         rate-rules:
           - policy-id: demo-rate
             permits: 1
-            period: 5s
+            period: 60s
             burst: 2
       "[demo.mapped]":
         policy-id: demo-mapped-policy
@@ -263,7 +263,7 @@ resilio:
         rate-rules:
           - policy-id: demo-rate
             permits: 1
-            period: 5s
+            period: 60s
             burst: 2
 
 management:
@@ -307,13 +307,13 @@ resilio:
 
 不要用索引式环境变量（如 `RESILIO_SPRING_SHAREDQUOTA_RULES_0_FAILUREPOLICY`）覆盖规则字段：它会把整个列表元素替换成只含该字段的新对象，启动报「共享配额规则缺少 resource」。
 
-### 6.4 签名快照（`signed-snapshot`）
+### 6.4 签名快照（`signed-snapshot`，demo 已内置可运行装配）
 
 ```yaml
 resilio:
   spring:
     enabled: true
-    policy-source: signed-snapshot        # 只声明来源，不在这里写 Nacos 地址/公钥
+    policy-source: signed-snapshot        # 只声明来源；Nacos 地址/公钥一律走环境变量
     fail-on-missing-policy: true
     mvc:
       enabled: true
@@ -321,19 +321,37 @@ resilio:
         "[/api/demo/mapped/{id}]": demo.mapped
 ```
 
-starter **不提供** `server-addr`/`public-key`/`data-id` 之类的属性。走这条路必须由宿主提供一个 `SignedPolicyRuntime` Bean：
+starter 不提供 `server-addr`/`public-key`/`data-id` 属性；这条路由宿主提供 `SignedPolicyRuntime`。MVC demo 里已有一份完整实现：
+`yakim-resilio-example-spring-mvc/src/main/java/.../SignedSnapshotConfiguration.java`，装配 `SignedPolicyRuntime` + `NacosPolicyClient`（订阅 DataId、验签、注册/心跳/ACK），与编程式样例 `example-local` 一一对应。DataId 由客户端按 `resilio-<application>-policy.json` 生成，不需要配置。
 
-```java
-@Bean
-SignedPolicyRuntime signedPolicyRuntime(RuleDocument.Scope scope,
-                                        Map<String, PublicKey> keys,   // kid -> Ed25519 公钥
-                                        Path lastGoodCache) {
-    return new SignedPolicyRuntime(scope, keys, lastGoodCache,
-            0L /* minimumRevision，不低于注册时要求 */, NanoClock.system());
-}
+必需环境变量（缺一个就启动失败并列出全量必需项）：
+
+| 变量 | 说明 |
+|---|---|
+| `RESILIO_NACOS_SERVER` | `host:8848`；**客户端配置走 gRPC，端口转发必须同时转 8848 与 9848** |
+| `RESILIO_NACOS_NAMESPACE` | 默认 `resilio-local-integration` |
+| `RESILIO_NACOS_USERNAME` / `RESILIO_NACOS_PASSWORD` | SDK 侧只读账号（默认 `resilio-reader`），与发布账号分离 |
+| `RESILIO_SIGNING_PUBLIC_KEY` | Base64 X.509 Ed25519 公钥 |
+| `RESILIO_PUBLIC_KEY_ID` | 默认 `local-key-1`，需与信封 `keyId` 一致 |
+| `RESILIO_APP_TOKEN` | 向控制面注册用的机器凭据 |
+| `RESILIO_CONTROL_PLANE` | 例 `http://127.0.0.1:18080` |
+| `RESILIO_SCOPE_WORKSPACE/ENVIRONMENT/APPLICATION` | 默认 `local` / `integration` / `demo-local` |
+| `RESILIO_POD_UID` | 注册消息按 UUID 解析；默认自动生成，传主机名会报 `Invalid UUID string` |
+| 可选 | `RESILIO_LAST_GOOD_CACHE`、`RESILIO_MIN_REVISION`、`RESILIO_BOOTSTRAP_POLICY` |
+
+本地跑真实链路（控制面已发布 `demo-local` 的策略）：
+
+```bash
+kubectl -n yakim-resilio-local port-forward svc/nacos 8848:8848
+kubectl -n yakim-resilio-local port-forward svc/nacos 9848:9848   # 少了这个，getConfig 会静默超时
+kubectl -n yakim-resilio-local port-forward svc/control-plane 18080:8080
+export SPRING_PROFILES_ACTIVE=signed RESILIO_NACOS_SERVER=127.0.0.1:8848 \
+  RESILIO_NACOS_PASSWORD=... RESILIO_SIGNING_PUBLIC_KEY=... \
+  RESILIO_APP_TOKEN=... RESILIO_CONTROL_PLANE=http://127.0.0.1:18080
+mvn -Pcontrol-plane -pl yakim-resilio-example-spring-mvc spring-boot:run
 ```
 
-典型组合是与 `NacosPolicyClient` 一起装配（订阅 DataId、验签、注册/心跳/ACK）。没有该 Bean 时启动失败并提示「需要 SignedPolicyRuntime Bean」——不会静默回落到 properties。
+实测行为（本仓库已验证）：应用启动后约 10s 快照生效，`GET /api/demo/x` 返回 200；同一进程里 `GET /api/demo/mapped/1` 返回 503 `NO_POLICY` —— 发布文档里没有 `demo.mapped`，**证明资源集合完全来自签名快照而不是本地配置**。快照未应用前所有声明资源都是 503 `NO_POLICY`（未就绪），不是配置错误。
 
 ### 6.5 控制面（环境变量，对应 `application.yml`）
 
@@ -370,6 +388,7 @@ management:
 - 适配器是 optional：MVC 随 starter 提供；WebFlux / Gateway / CircuitBreaker / Redis 配额 / rule-nacos 需要显式加依赖。
 - 删掉策略但保留 `@Governed` 声明时，默认 503 `NO_POLICY`，不是放行。
 - 测试里固定 profile（`@ActiveProfiles`），否则父 shell 的 `SPRING_PROFILES_ACTIVE` 会被继承，表现成莫名其妙的 400/429。
+- 调用方用带重试的 HTTP 客户端（如 Apache HttpClient5）时，**429 会按 `Retry-After` 自动重试**：睡满再请求，令牌已回补，看起来像“限流没生效”。写断言要用无重试客户端（本仓库测试因此改用 `SimpleClientHttpRequestFactory`）；客户端侧也建议给长 `Retry-After` 设上限。
 
 ## 行为语义（接入必读）
 

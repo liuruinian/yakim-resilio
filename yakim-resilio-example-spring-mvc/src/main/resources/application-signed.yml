@@ -1,23 +1,20 @@
 # 签名快照策略源：规则来自 Nacos 中经 Ed25519 签名的快照，由控制面发布。
 #
-# 重要：starter **不提供** server-addr / public-key / data-id 之类的配置属性。
-# `policy-source=signed-snapshot` 只要求容器里存在一个 SignedPolicyRuntime Bean，由宿主自己装配：
+# 装配在 SignedSnapshotConfiguration（profile=signed）：SignedPolicyRuntime + NacosPolicyClient，
+# 与编程式样例 example-local 的接线一一对应。YAML 里只声明「用哪个来源」，
+# Nacos 地址/账号/公钥/控制面地址一律走环境变量（属于部署期秘密，不进配置文件）：
 #
-#   new SignedPolicyRuntime(RuleDocument.Scope scope,
-#                           Map<String, PublicKey> keys,   // kid -> Ed25519 公钥
-#                           Path cache,                    // last-good 落盘位置
-#                           long minimumRevision,          // 不低于注册时的最低 revision
-#                           NanoClock clock)
+#   SPRING_PROFILES_ACTIVE=signed
+#   RESILIO_NACOS_SERVER=127.0.0.1:8848        RESILIO_NACOS_NAMESPACE=resilio-local-integration
+#   RESILIO_NACOS_USERNAME=resilio-reader      RESILIO_NACOS_PASSWORD=...
+#   注意：Nacos 3.x 客户端走 gRPC，做端口转发时必须同时转 8848 与 9848，否则 getConfig 静默超时。
+#   RESILIO_POD_UID 必须能按 UUID 解析（缺省自动生成），传主机名会报 Invalid UUID string。
+#   RESILIO_SIGNING_PUBLIC_KEY=<Base64 X.509 Ed25519 公钥>   RESILIO_PUBLIC_KEY_ID=local-key-1
+#   RESILIO_APP_TOKEN=...                      RESILIO_CONTROL_PLANE=http://127.0.0.1:18080
+#   RESILIO_SCOPE_WORKSPACE/ENVIRONMENT/APPLICATION=local/integration/demo-local（默认值）
+#   可选：RESILIO_LAST_GOOD_CACHE、RESILIO_MIN_REVISION、RESILIO_BOOTSTRAP_POLICY
 #
-# 典型组合是与 NacosPolicyClient 一起装配（订阅 DataId、验签、注册/心跳/ACK）：
-#
-#   new NacosPolicyClient(configService, runtime, scope, podUid, bootId, appToken, controlPlaneUri)
-#
-# 没提供该 Bean 时启动会失败并提示「policy-source=signed-snapshot 需要 SignedPolicyRuntime Bean」，
-# 这是刻意行为：不会静默回落到 properties 或全放行。
-#
-# 为什么 demo 不内置这套装配：它需要控制面发布链路（审批 + 命令哈希 + targetRef）才有意义，
-# 且 Nacos 地址/公钥属于部署期秘密，不适合写进示例配置。
+# 快照应用前，显式声明的资源会返回 503 NO_POLICY（未就绪），不代表配置错误。
 resilio:
   spring:
     enabled: true

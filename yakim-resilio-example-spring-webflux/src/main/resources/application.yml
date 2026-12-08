@@ -22,7 +22,7 @@ resilio:
         rate-rules:
           - policy-id: demo-rate
             permits: 1
-            period: 5s
+            period: 60s
             burst: 2
 
 management:

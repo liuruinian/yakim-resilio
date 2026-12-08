@@ -17,18 +17,28 @@ resilio:
       route-resources:
         "[/api/demo/mapped/{id}]": demo.mapped
         "[/api/demo/flaky]": demo.flaky
+        "[/api/demo/strict]": demo.strict
     circuitbreaker:
       enabled: true
     policies:
-      # 注解声明的资源：1 个/5s、突发 2 —— 第三次请求必然 429。
+      # 注解声明的资源：突发 2，补满一个令牌要 60s（故意拉长，避免测试/演示时刚好跨周期）
       "[demo.request]":
         policy-id: demo-policy
         max-concurrent-calls: 4
         rate-rules:
           - policy-id: demo-rate
             permits: 1
-            period: 5s
+            period: 60s
             burst: 2
+      # 测试用严格资源：1 小时才补一个令牌，任何墙钟抖动都不可能“自动放行”。
+      "[demo.strict]":
+        policy-id: demo-strict-policy
+        max-concurrent-calls: 2
+        rate-rules:
+          - policy-id: demo-strict-rate
+            permits: 1
+            period: 1h
+            burst: 1
       # 路由映射的资源：额度宽，只用来验证映射生效。
       "[demo.mapped]":
         policy-id: demo-mapped-policy

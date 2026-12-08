@@ -55,6 +55,15 @@ public class DemoController {
         return Map.of("endpoint", "mapped", "id", id);
     }
 
+    /**
+     * 无注解，由路由模板映射到 demo.strict：1 小时才补一个令牌，
+     * 用来做到“第二次必然 429”且不受墙钟抖动影响（测试与演示均可用）。
+     */
+    @GetMapping("/strict")
+    public Map<String, Object> strict() {
+        return Map.of("endpoint", "strict");
+    }
+
     /** 未声明治理的路径：两级路径与 {@code /{id}} 不冲突，用来对照“没配就没拦”。 */
     @GetMapping("/public/ping")
     public Map<String, Object> unlisted() {
