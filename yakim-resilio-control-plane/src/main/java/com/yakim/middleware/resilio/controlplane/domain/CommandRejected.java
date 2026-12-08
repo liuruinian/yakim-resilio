@@ -15,5 +15,5 @@ public final class CommandRejected extends RuntimeException {
         return kind;
     }
 
-    public enum Kind {CONFLICT, INVALID, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, NOT_READY}
+    public enum Kind {CONFLICT, INVALID, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, NOT_READY, RATE_LIMITED}
 }

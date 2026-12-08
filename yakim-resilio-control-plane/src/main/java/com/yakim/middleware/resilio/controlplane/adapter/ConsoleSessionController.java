@@ -100,6 +100,18 @@ public class ConsoleSessionController {
         return Map.of("loggedOut", true);
     }
 
+    public record ChangePassword(String oldPassword, String newPassword) { }
+
+    /**
+     * 自助改密。要求登录态（拦截器已保证），且必须验旧密码；
+     * 改完不强制重新登录——当前会话是本人，踢下去只会增加无效操作。
+     */
+    @PostMapping("/password")
+    public Object changePassword(@RequestBody ChangePassword body) {
+        users.changePassword(StpUtil.getLoginIdAsString(), body.oldPassword(), body.newPassword());
+        return Map.of("changed", true);
+    }
+
     @SuppressWarnings("unchecked")
     private Set<String> roles() {
         Object value = StpUtil.getSession().get(ROLES_KEY);

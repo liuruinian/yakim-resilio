@@ -48,12 +48,14 @@ const session = useSession()
 
 const username = ref('')
 const password = ref('')
-const tab = ref<'releases' | 'approvals' | 'quotas'>('releases')
+const tab = ref<'releases' | 'approvals' | 'quotas' | 'users'>('releases')
 const stateFilter = ref<string>('PENDING')
 
 const releases = ref<ReleaseRow[]>([])
 const approvals = ref<ApprovalRow[]>([])
 const quotas = ref<QuotaRow[]>([])
+const users = ref<{ username: string; roles: string[]; enabled: boolean }[]>([])
+const newUser = ref({ username: '', password: '', roles: 'development-admin' })
 
 // 配额编辑：发布只改 PG 并递增 epoch，投影才到 Redis，所以是两个按钮。
 const quotaForm = ref({ environment: 'local', domain: 'integration', quotaId: 'demo.quota',
@@ -73,7 +75,8 @@ const composerOpen = ref(false)
 const tabs = [
   { key: 'releases', label: '发布', action: 'release:read' },
   { key: 'approvals', label: '审批', action: 'approval:read' },
-  { key: 'quotas', label: '配额', action: 'quota:read' }
+  { key: 'quotas', label: '配额', action: 'quota:read' },
+  { key: 'users', label: '用户', action: 'user:read' }
 ] as const
 
 /** 没有对应 action 的页签不展示：后端也会拒，但没必要让用户点一次才知道。 */
@@ -96,9 +99,13 @@ async function load() {
       const query = stateFilter.value ? `&state=${stateFilter.value}` : ''
       const result = await session.call<{ items: ApprovalRow[] }>(`/console/api/approvals?limit=50${query}`)
       approvals.value = result.items
-    } else {
+    } else if (tab.value === 'quotas') {
       const result = await session.call<{ items: QuotaRow[] }>('/console/api/shared-quotas?limit=50')
       quotas.value = result.items
+    } else {
+      const result = await session.call<{ items: { username: string; roles: string[]; enabled: boolean }[] }>(
+        '/console/api/users')
+      users.value = result.items
     }
   } catch (problem) {
     failure.value = String(problem instanceof Error ? problem.message : problem)
@@ -112,7 +119,7 @@ async function submitLogin() {
   if (session.info) await load()
 }
 
-function switchTab(next: 'releases' | 'approvals' | 'quotas') {
+function switchTab(next: 'releases' | 'approvals' | 'quotas' | 'users') {
   tab.value = next
   notice.value = null
   void load()
@@ -256,6 +263,66 @@ async function decide(row: ApprovalRow, approve: boolean) {
     failure.value = String(problem instanceof Error ? problem.message : problem)
   }
 }
+
+async function createUser() {
+  failure.value = null
+  notice.value = null
+  try {
+    await session.call('/console/api/users', {
+      method: 'POST', body: JSON.stringify(newUser.value)
+    })
+    notice.value = `已创建用户 ${newUser.value.username}`
+    newUser.value = { username: '', password: '', roles: 'development-admin' }
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function toggleUser(user: { username: string; roles: string[]; enabled: boolean }) {
+  failure.value = null
+  notice.value = null
+  try {
+    await session.call(`/console/api/users/${user.username}`, {
+      method: 'PUT',
+      body: JSON.stringify({ roles: user.roles.join(','), enabled: !user.enabled })
+    })
+    await load()
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function resetPassword(user: { username: string }) {
+  const next = window.prompt(`为 ${user.username} 设置新密码（至少 10 位）`)
+  if (!next) return
+  failure.value = null
+  try {
+    await session.call(`/console/api/users/${user.username}/password`, {
+      method: 'POST', body: JSON.stringify({ password: next })
+    })
+    notice.value = `已重置 ${user.username} 的密码`
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
+
+async function changeOwnPassword() {
+  const current = window.prompt('当前密码')
+  if (!current) return
+  const next = window.prompt('新密码（至少 10 位，且不能与旧密码相同）')
+  if (!next) return
+  failure.value = null
+  notice.value = null
+  try {
+    await session.call('/console/api/session/password', {
+      method: 'POST', body: JSON.stringify({ oldPassword: current, newPassword: next })
+    })
+    notice.value = '密码已修改'
+  } catch (problem) {
+    failure.value = String(problem instanceof Error ? problem.message : problem)
+  }
+}
 </script>
 
 <template>
@@ -265,6 +332,7 @@ async function decide(row: ApprovalRow, approve: boolean) {
       <span v-if="session.info" class="who">
         <code>{{ session.info.subject }}</code>
         <code>{{ session.info.roles.join(',') }}</code>
+        <button @click="changeOwnPassword">改密</button>
         <button @click="session.logout()">退出</button>
       </span>
     </header>
@@ -415,6 +483,40 @@ async function decide(row: ApprovalRow, approve: boolean) {
               </td>
             </tr>
             <tr v-if="!quotas.length"><td colspan="9" class="empty">暂无共享配额配置</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section v-if="tab === 'users'">
+        <div v-if="session.can('user:write')" class="composer">
+          <p class="hint">密码至少 10 位；不提供删除——账号关联审计记录，停用即可。</p>
+          <div class="grid">
+            <input v-model="newUser.username" placeholder="username" />
+            <input v-model="newUser.password" type="password" placeholder="初始密码" />
+            <input v-model="newUser.roles" placeholder="roles（逗号分隔）" />
+          </div>
+          <div class="bar">
+            <button @click="createUser">新增用户</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in users" :key="u.username">
+              <td><code>{{ u.username }}</code></td>
+              <td>{{ u.roles.join(',') }}</td>
+              <td :class="u.enabled ? 'ok' : 'warn'">{{ u.enabled ? '启用' : '停用' }}</td>
+              <td>
+                <template v-if="session.can('user:write')">
+                  <button @click="toggleUser(u)">{{ u.enabled ? '停用' : '启用' }}</button>
+                  <button class="danger" @click="resetPassword(u)">重置密码</button>
+                </template>
+                <span v-else class="hint">—</span>
+              </td>
+            </tr>
+            <tr v-if="!users.length"><td colspan="4" class="empty">暂无用户</td></tr>
           </tbody>
         </table>
       </section>

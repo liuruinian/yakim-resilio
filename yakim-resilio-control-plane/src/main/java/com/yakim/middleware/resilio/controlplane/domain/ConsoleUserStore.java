@@ -1,5 +1,6 @@
 package com.yakim.middleware.resilio.controlplane.domain;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -15,9 +16,14 @@ public interface ConsoleUserStore {
 
     Optional<ConsoleUser> find(String username);
 
+    List<ConsoleUser> list();
+
     /** 仅当用户不存在时创建；已存在什么也不做（避免重启覆盖运维改过的密码）。 */
     void insertIfAbsent(String username, String passwordHash, String roles);
 
-    /** 显式重置：仅引导器在 RESILIO_CONSOLE_ADMIN_RESET=true 时调用。 */
+    /** 回写密码散列：重置密码与「强度升级后透明重算」共用这一个入口。 */
     void updateCredentials(String username, String passwordHash, String roles);
+
+    /** 只改角色与启用位，不碰密码。 */
+    void updateMeta(String username, String roles, boolean enabled);
 }

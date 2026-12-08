@@ -1,5 +1,6 @@
 package com.yakim.middleware.resilio.controlplane.infrastructure;
 
+import java.util.List;
 import java.util.Map;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
@@ -32,7 +33,23 @@ public interface ConsoleUserMapper {
             SET password_hash = #{passwordHash}, roles = #{roles}, updated_at = now()
             WHERE username = #{username}
             """)
-    int update(@Param("username") String username,
-               @Param("passwordHash") String passwordHash,
-               @Param("roles") String roles);
+    int updateCredentials(@Param("username") String username,
+                          @Param("passwordHash") String passwordHash,
+                          @Param("roles") String roles);
+
+    @Update("""
+            UPDATE resilio.console_user
+            SET roles = #{roles}, enabled = #{enabled}, updated_at = now()
+            WHERE username = #{username}
+            """)
+    int updateMeta(@Param("username") String username,
+                   @Param("roles") String roles,
+                   @Param("enabled") boolean enabled);
+
+    @Select("""
+            SELECT username, password_hash, roles, enabled
+            FROM resilio.console_user
+            ORDER BY username
+            """)
+    List<Map<String, Object>> listAll();
 }

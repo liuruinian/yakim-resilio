@@ -2,6 +2,7 @@ package com.yakim.middleware.resilio.controlplane.infrastructure;
 
 import com.yakim.middleware.resilio.controlplane.domain.ConsoleUserStore;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -47,6 +48,22 @@ public class JdbcConsoleUserStore implements ConsoleUserStore {
 
     @Override
     public void updateCredentials(String username, String passwordHash, String roles) {
-        mapper.update(username, passwordHash, roles);
+        mapper.updateCredentials(username, passwordHash, roles);
+    }
+
+    @Override
+    public void updateMeta(String username, String roles, boolean enabled) {
+        mapper.updateMeta(username, roles, enabled);
+    }
+
+    @Override
+    public List<ConsoleUser> list() {
+        return mapper.listAll().stream()
+                .map(row -> new ConsoleUser(
+                        String.valueOf(row.get("username")),
+                        String.valueOf(row.get("password_hash")),
+                        parseRoles(row.get("roles")),
+                        Boolean.TRUE.equals(row.get("enabled"))))
+                .toList();
     }
 }

@@ -79,6 +79,15 @@ try {
     if (cells[6] !== cells[7]) throw new Error(`版本 ${cells[6]} != 已投影 ${cells[7]}`)
   })
 
+  await step('用户页签可见且包含当前账号', async () => {
+    await page.getByRole('button', { name: '用户' }).click()
+    const row = page.locator('tr', { hasText: USERNAME }).first()
+    await row.waitFor({ timeout: 10000 })
+    // 不展示密码散列：整页文本里不允许出现 pbkdf2。
+    const body = await page.locator('body').innerText()
+    if (body.includes('pbkdf2')) throw new Error('页面泄露了密码散列')
+  })
+
   await step('退出回到登录页', async () => {
     await page.getByRole('button', { name: '退出' }).click()
     await page.locator('input[placeholder="用户名"]').waitFor({ timeout: 10000 })

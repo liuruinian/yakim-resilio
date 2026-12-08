@@ -21,6 +21,7 @@ public class LocalErrorHandler {
             case INVALID -> 422;
             case NOT_FOUND -> 404;
             case NOT_READY -> 503;
+            case RATE_LIMITED -> 429;
         };
         return ResponseEntity.status(status).body(Map.of("reason", failure.getMessage()));
     }
