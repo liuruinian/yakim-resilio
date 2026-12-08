@@ -13,5 +13,13 @@ public interface AuditStore {
      */
     void record(String actor, String action, String result, String reason);
 
+    /**
+     * 带操作对象的审计：账号管理要回答「谁改了谁」，只记 actor + action 不够。
+     * 默认实现忽略 target，保持旧存储不需改动。
+     */
+    default void record(String actor, String action, String result, String reason, String target) {
+        record(actor, action, result, reason);
+    }
+
     AuditStore NOOP = (actor, action, result, reason) -> { };
 }

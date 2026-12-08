@@ -56,6 +56,10 @@ const approvals = ref<ApprovalRow[]>([])
 const quotas = ref<QuotaRow[]>([])
 const users = ref<{ username: string; roles: string[]; enabled: boolean }[]>([])
 const newUser = ref({ username: '', password: '', roles: 'development-admin' })
+// 内联表单状态：不弹 window.prompt。重置密码按行就地展开，改密在顶部面板。
+const resetTarget = ref('')
+const resetValue = ref('')
+const ownPassword = ref({ open: false, current: '', next: '' })
 
 // 配额编辑：发布只改 PG 并递增 epoch，投影才到 Redis，所以是两个按钮。
 const quotaForm = ref({ environment: 'local', domain: 'integration', quotaId: 'demo.quota',
@@ -294,31 +298,34 @@ async function toggleUser(user: { username: string; roles: string[]; enabled: bo
 }
 
 async function resetPassword(user: { username: string }) {
-  const next = window.prompt(`为 ${user.username} 设置新密码（至少 10 位）`)
-  if (!next) return
+  resetTarget.value = user.username
+  resetValue.value = ''
+}
+
+async function submitReset(username: string) {
   failure.value = null
   try {
-    await session.call(`/console/api/users/${user.username}/password`, {
-      method: 'POST', body: JSON.stringify({ password: next })
+    await session.call(`/console/api/users/${username}/password`, {
+      method: 'POST', body: JSON.stringify({ password: resetValue.value })
     })
-    notice.value = `已重置 ${user.username} 的密码`
+    notice.value = `已重置 ${username} 的密码`
+    resetTarget.value = ''
+    resetValue.value = ''
   } catch (problem) {
     failure.value = String(problem instanceof Error ? problem.message : problem)
   }
 }
 
-async function changeOwnPassword() {
-  const current = window.prompt('当前密码')
-  if (!current) return
-  const next = window.prompt('新密码（至少 10 位，且不能与旧密码相同）')
-  if (!next) return
+async function submitOwnPassword() {
   failure.value = null
   notice.value = null
   try {
     await session.call('/console/api/session/password', {
-      method: 'POST', body: JSON.stringify({ oldPassword: current, newPassword: next })
+      method: 'POST',
+      body: JSON.stringify({ oldPassword: ownPassword.value.current, newPassword: ownPassword.value.next })
     })
     notice.value = '密码已修改'
+    ownPassword.value = { open: false, current: '', next: '' }
   } catch (problem) {
     failure.value = String(problem instanceof Error ? problem.message : problem)
   }
@@ -332,10 +339,22 @@ async function changeOwnPassword() {
       <span v-if="session.info" class="who">
         <code>{{ session.info.subject }}</code>
         <code>{{ session.info.roles.join(',') }}</code>
-        <button @click="changeOwnPassword">改密</button>
+        <button @click="ownPassword.open = !ownPassword.open">改密</button>
         <button @click="session.logout()">退出</button>
       </span>
     </header>
+
+    <div v-if="session.info && ownPassword.open" class="composer">
+      <p class="hint">至少 10 位，且不能与旧密码相同。</p>
+      <div class="grid">
+        <input v-model="ownPassword.current" type="password" placeholder="当前密码" autocomplete="current-password" />
+        <input v-model="ownPassword.next" type="password" placeholder="新密码" autocomplete="new-password" />
+      </div>
+      <div class="bar">
+        <button @click="submitOwnPassword">保存新密码</button>
+        <button class="ghost" @click="ownPassword.open = false">取消</button>
+      </div>
+    </div>
 
     <main v-if="!session.info" class="login">
       <h2>登录</h2>
@@ -510,8 +529,16 @@ async function changeOwnPassword() {
               <td :class="u.enabled ? 'ok' : 'warn'">{{ u.enabled ? '启用' : '停用' }}</td>
               <td>
                 <template v-if="session.can('user:write')">
-                  <button @click="toggleUser(u)">{{ u.enabled ? '停用' : '启用' }}</button>
-                  <button class="danger" @click="resetPassword(u)">重置密码</button>
+                  <template v-if="resetTarget === u.username">
+                    <input v-model="resetValue" type="password" placeholder="新密码（≥10 位）"
+                           autocomplete="new-password" />
+                    <button @click="submitReset(u.username)">保存</button>
+                    <button class="ghost" @click="resetTarget = ''">取消</button>
+                  </template>
+                  <template v-else>
+                    <button @click="toggleUser(u)">{{ u.enabled ? '停用' : '启用' }}</button>
+                    <button class="danger" @click="resetPassword(u)">重置密码</button>
+                  </template>
                 </template>
                 <span v-else class="hint">—</span>
               </td>

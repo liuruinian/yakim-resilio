@@ -1,7 +1,9 @@
 package com.yakim.middleware.resilio.controlplane.adapter;
 
 import cn.dev33.satoken.annotation.SaCheckPermission;
+import cn.dev33.satoken.stp.StpUtil;
 import com.yakim.middleware.resilio.controlplane.app.ConsoleUserService;
+import com.yakim.middleware.resilio.controlplane.domain.AuditStore;
 import com.yakim.middleware.resilio.controlplane.domain.CommandRejected;
 import com.yakim.middleware.resilio.controlplane.domain.ConsoleUserStore;
 import com.yakim.middleware.resilio.controlplane.security.PasswordHasher;
@@ -36,10 +38,12 @@ public class ConsoleUserController {
 
     private final ConsoleUserStore users;
     private final ConsoleUserService service;
+    private final AuditStore audit;
 
-    public ConsoleUserController(ConsoleUserStore users, ConsoleUserService service) {
+    public ConsoleUserController(ConsoleUserStore users, ConsoleUserService service, AuditStore audit) {
         this.users = users;
         this.service = service;
+        this.audit = audit;
     }
 
     public record Create(String username, String password, String roles) { }
@@ -67,31 +71,52 @@ public class ConsoleUserController {
     @SaCheckPermission(USER_WRITE)
     public Object create(@RequestBody Create body) {
         String username = body.username() == null ? "" : body.username().trim();
-        if (!username.matches("[A-Za-z0-9._-]{3,32}")) {
-            throw new CommandRejected(CommandRejected.Kind.INVALID, "INVALID_USERNAME");
+        try {
+            if (!username.matches("[A-Za-z0-9._-]{3,32}")) {
+                throw new CommandRejected(CommandRejected.Kind.INVALID, "INVALID_USERNAME");
+            }
+            ConsoleUserService.requirePasswordPolicy(body.password());
+            if (users.find(username).isPresent()) {
+                throw new CommandRejected(CommandRejected.Kind.CONFLICT, "USER_EXISTS");
+            }
+            users.insertIfAbsent(username, PasswordHasher.hash(body.password()), normalizeRoles(body.roles()));
+            // 账号变更是审计重点：成功记 GRANTED，失败也在 catch 里记 DENIED。
+            audit.record(StpUtil.getLoginIdAsString(), "user:create", "GRANTED", "", username);
+            return Map.of("username", username, "created", true);
+        } catch (CommandRejected failure) {
+            audit.record(StpUtil.getLoginIdAsString(), "user:create", "DENIED", failure.getMessage(), username);
+            throw failure;
         }
-        ConsoleUserService.requirePasswordPolicy(body.password());
-        if (users.find(username).isPresent()) {
-            throw new CommandRejected(CommandRejected.Kind.CONFLICT, "USER_EXISTS");
-        }
-        users.insertIfAbsent(username, PasswordHasher.hash(body.password()), normalizeRoles(body.roles()));
-        return Map.of("username", username, "created", true);
     }
 
     @PutMapping("/console/api/users/{username}")
     @SaCheckPermission(USER_WRITE)
     public Object update(@PathVariable("username") String username, @RequestBody Meta body) {
-        ConsoleUserStore.ConsoleUser existing = users.find(username)
-                .orElseThrow(() -> new CommandRejected(CommandRejected.Kind.NOT_FOUND, "USER_NOT_FOUND"));
-        users.updateMeta(existing.username(), normalizeRoles(body.roles()), body.enabled());
-        return Map.of("username", existing.username(), "enabled", body.enabled());
+        try {
+            ConsoleUserStore.ConsoleUser existing = users.find(username)
+                    .orElseThrow(() -> new CommandRejected(CommandRejected.Kind.NOT_FOUND, "USER_NOT_FOUND"));
+            users.updateMeta(existing.username(), normalizeRoles(body.roles()), body.enabled());
+            audit.record(StpUtil.getLoginIdAsString(), "user:update", "GRANTED",
+                    body.enabled() ? "" : "DISABLED", existing.username());
+            return Map.of("username", existing.username(), "enabled", body.enabled());
+        } catch (CommandRejected failure) {
+            audit.record(StpUtil.getLoginIdAsString(), "user:update", "DENIED", failure.getMessage(), username);
+            throw failure;
+        }
     }
 
     @PostMapping("/console/api/users/{username}/password")
     @SaCheckPermission(USER_WRITE)
     public Object reset(@PathVariable("username") String username, @RequestBody Reset body) {
-        service.resetPassword(username, body.password());
-        return Map.of("username", username, "reset", true);
+        try {
+            service.resetPassword(username, body.password());
+            audit.record(StpUtil.getLoginIdAsString(), "user:reset-password", "GRANTED", "", username);
+            return Map.of("username", username, "reset", true);
+        } catch (CommandRejected failure) {
+            audit.record(StpUtil.getLoginIdAsString(), "user:reset-password", "DENIED",
+                    failure.getMessage(), username);
+            throw failure;
+        }
     }
 
     /** 归一化角色串：去空、去重、排序，避免存进库里出现 "a,,b" 或大小写漂移。 */

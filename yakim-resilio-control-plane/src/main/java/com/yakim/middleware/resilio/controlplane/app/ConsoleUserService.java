@@ -25,6 +25,7 @@ import org.springframework.stereotype.Service;
 public class ConsoleUserService {
 
     public static final int MAX_FAILURES = 5;
+    public static final int MAX_IP_FAILURES = 20;
     public static final int FAILURE_WINDOW_SECONDS = 300;
     public static final int MIN_PASSWORD_LENGTH = 10;
 
@@ -38,12 +39,16 @@ public class ConsoleUserService {
         this.attempts = attempts;
     }
 
-    public Optional<Authenticated> authenticate(String username, String password) {
+    public Optional<Authenticated> authenticate(String username, String password, String clientIp) {
         if (username == null || username.isBlank() || password == null || password.isEmpty()) {
             return Optional.empty();
         }
         String name = username.trim();
-        if (attempts.current(name) >= MAX_FAILURES) {
+        String userKey = "user:" + name;
+        String ipKey = clientIp == null || clientIp.isBlank() ? null : "ip:" + clientIp;
+        // 双维度限速：只按用户计，换个用户名就能绕开；只按 IP 计，共享出口会互相误伤。
+        if (attempts.current(userKey) >= MAX_FAILURES
+                || (ipKey != null && attempts.current(ipKey) >= MAX_IP_FAILURES)) {
             // 不提示还剩多少次——那等于告诉攻击者窗口边界。
             throw new CommandRejected(CommandRejected.Kind.RATE_LIMITED, "TOO_MANY_ATTEMPTS");
         }
@@ -51,16 +56,23 @@ public class ConsoleUserService {
                 .filter(user -> user.enabled())
                 .filter(user -> PasswordHasher.verify(password, user.passwordHash()));
         if (matched.isEmpty()) {
-            attempts.recordFailure(name, FAILURE_WINDOW_SECONDS);
+            attempts.recordFailure(userKey, FAILURE_WINDOW_SECONDS);
+            if (ipKey != null) attempts.recordFailure(ipKey, FAILURE_WINDOW_SECONDS);
             return Optional.empty();
         }
         ConsoleUserStore.ConsoleUser user = matched.get();
-        attempts.clear(name);
+        attempts.clear(userKey);
+        if (ipKey != null) attempts.clear(ipKey);
         if (PasswordHasher.needsUpgrade(user.passwordHash())) {
             // 强度提升后老用户首次登录自动重算，代价只有这一次登录。
             users.updateCredentials(user.username(), PasswordHasher.hash(password), join(user.roles()));
         }
         return Optional.of(new Authenticated(user.username(), user.roles()));
+    }
+
+    /** 兼容旧调用点：没有来源地址时只按用户维度限速。 */
+    public Optional<Authenticated> authenticate(String username, String password) {
+        return authenticate(username, password, null);
     }
 
     /** 自助改密：必须验旧密码，新密码不得与旧密码相同。 */
@@ -75,7 +87,7 @@ public class ConsoleUserService {
             throw new CommandRejected(CommandRejected.Kind.INVALID, "PASSWORD_UNCHANGED");
         }
         users.updateCredentials(user.username(), PasswordHasher.hash(newPassword), join(user.roles()));
-        attempts.clear(username);
+        attempts.clear("user:" + username);
     }
 
     public void resetPassword(String username, String newPassword) {
@@ -83,7 +95,7 @@ public class ConsoleUserService {
         ConsoleUserStore.ConsoleUser user = users.find(username)
                 .orElseThrow(() -> new CommandRejected(CommandRejected.Kind.NOT_FOUND, "USER_NOT_FOUND"));
         users.updateCredentials(username, PasswordHasher.hash(newPassword), join(user.roles()));
-        attempts.clear(username);
+        attempts.clear("user:" + username);
     }
 
     public static void requirePasswordPolicy(String password) {

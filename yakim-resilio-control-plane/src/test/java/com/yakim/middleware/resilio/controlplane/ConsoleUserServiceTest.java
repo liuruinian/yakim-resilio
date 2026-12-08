@@ -84,9 +84,10 @@ class ConsoleUserServiceTest {
                 PasswordHasher.hash("pass-123456"), Set.of("development-admin"), true));
         var service = new ConsoleUserService(store, attempts);
 
-        var result = service.authenticate("admin", "pass-123456");
+        var result = service.authenticate("admin", "pass-123456", "10.0.0.1");
         assertTrue(result.isPresent());
-        assertEquals(0, attempts.current("admin"));
+        assertEquals(0, attempts.current("user:admin"));
+        assertEquals(0, attempts.current("ip:10.0.0.1"), "成功登录应同时清掉 IP 计数");
         assertTrue(PasswordHasher.needsUpgrade(store.updatedHash.get()) == false,
                 "当前强度散列不应被重写");
     }
@@ -100,11 +101,26 @@ class ConsoleUserServiceTest {
         var service = new ConsoleUserService(store, attempts);
 
         for (int i = 0; i < ConsoleUserService.MAX_FAILURES; i++) {
-            assertTrue(service.authenticate("admin", "wrong").isEmpty());
+            assertTrue(service.authenticate("admin", "wrong", "10.0.0.1").isEmpty());
         }
         // 第 6 次不再比对密码，直接 429——否则限速形同虚设。
         CommandRejected rejected = assertThrows(CommandRejected.class,
-                () -> service.authenticate("admin", "pass-123456"));
+                () -> service.authenticate("admin", "pass-123456", "10.0.0.1"));
+        assertEquals(CommandRejected.Kind.RATE_LIMITED, rejected.kind());
+    }
+
+    @Test
+    void randomUsernamesFromOneAddressStillHitTheIpLimit() {
+        Store store = new Store();
+        Attempts attempts = new Attempts();
+        var service = new ConsoleUserService(store, attempts);
+
+        // 换着用户名试：用户维度各自只有 1 次，但如果只按用户计就永远锁不住。
+        for (int i = 0; i < ConsoleUserService.MAX_IP_FAILURES; i++) {
+            assertTrue(service.authenticate("bot-" + i, "wrong", "10.9.9.9").isEmpty());
+        }
+        CommandRejected rejected = assertThrows(CommandRejected.class,
+                () -> service.authenticate("another-name", "wrong", "10.9.9.9"));
         assertEquals(CommandRejected.Kind.RATE_LIMITED, rejected.kind());
     }
 

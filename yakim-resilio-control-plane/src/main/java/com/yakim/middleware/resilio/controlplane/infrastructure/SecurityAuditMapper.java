@@ -20,6 +20,21 @@ public interface SecurityAuditMapper extends AuditStore {
                 @Param("result") String result,
                 @Param("reason") String reason);
 
+    @Override
+    default void record(String actor, String action, String result, String reason, String target) {
+        recordTarget(actor, action, result, reason, target);
+    }
+
+    @Insert("""
+            INSERT INTO resilio.security_audit (actor, action, result, reason, target)
+            VALUES (#{actor}, #{action}, #{result}, #{reason}, #{target})
+            """)
+    void recordTarget(@Param("actor") String actor,
+                      @Param("action") String action,
+                      @Param("result") String result,
+                      @Param("reason") String reason,
+                      @Param("target") String target);
+
     /** 导出用：按时间区间倒序，上限由调用方夹紧。 */
     @Select("""
             SELECT actor, action, result, reason, created_at

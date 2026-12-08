@@ -7,6 +7,7 @@ import com.yakim.middleware.resilio.controlplane.app.MachineService;
 import com.yakim.middleware.resilio.controlplane.domain.CommandRejected;
 import com.yakim.middleware.resilio.controlplane.domain.Principal;
 import com.yakim.middleware.resilio.controlplane.security.RbacPolicy;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -53,12 +54,12 @@ public class ConsoleSessionController {
     public record Login(String username, String password, String authorization) { }
     
     @PostMapping("/login")
-    public Object login(@RequestBody Login body) {
+    public Object login(@RequestBody Login body, HttpServletRequest request) {
         String subject;
         Set<String> roles;
         if (body.username() != null && !body.username().isBlank()) {
             ConsoleUserService.Authenticated authenticated = users
-                    .authenticate(body.username(), body.password())
+                    .authenticate(body.username(), body.password(), clientIp(request))
                     .orElseThrow(() -> new CommandRejected(
                             CommandRejected.Kind.UNAUTHORIZED, "INVALID_CREDENTIAL"));
             subject = authenticated.subject();
@@ -110,6 +111,18 @@ public class ConsoleSessionController {
     public Object changePassword(@RequestBody ChangePassword body) {
         users.changePassword(StpUtil.getLoginIdAsString(), body.oldPassword(), body.newPassword());
         return Map.of("changed", true);
+    }
+
+    /**
+     * 取来源地址用于 IP 维度限速。优先信任反向代理写入的第一段 X-Forwarded-For；
+     * 直连时退回 remoteAddr。这里只用于计频，不作为授权依据。
+     */
+    private static String clientIp(HttpServletRequest request) {
+        String forwarded = request.getHeader("X-Forwarded-For");
+        if (forwarded != null && !forwarded.isBlank()) {
+            return forwarded.split(",")[0].trim();
+        }
+        return request.getRemoteAddr();
     }
 
     @SuppressWarnings("unchecked")
