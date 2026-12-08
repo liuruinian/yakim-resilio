@@ -842,6 +842,103 @@ def demo_gate():
     print("DEMO_GATE_OK 真实集群：MVC/WebFlux 准入与拒绝、出站 fallback、配额降级头均符合预期。", flush=True)
 
 
+def signed_gate():
+    """签名快照链路自动化：Nacos 订阅 → 验签 → 注册/心跳/ACK → 治理生效。
+
+    断言三件事：
+      1) 快照生效后，发布文档中的资源放行（200）；
+      2) 发布文档中没有的资源返回 503 NO_POLICY（证明资源集合来自快照，不是本地配置）；
+      3) 缺必需环境变量时启动失败并给出可读错误。
+    前置：已完成 deploy（控制面与 Nacos 在跑），且控制面已发布 demo-local 策略。
+    """
+    import subprocess
+    import urllib.error
+    import urllib.request
+
+    preflight()
+    module = "yakim-resilio-example-spring-mvc"
+    jar = ROOT / module / "target" / f"{module}-0.1.0-SNAPSHOT.jar"
+    if not jar.exists():
+        raise RuntimeError(f"缺少 {jar.name}，请先 mvn -Pcontrol-plane package")
+    newest = max((p.stat().st_mtime for p in (ROOT / module / "src").rglob("*") if p.is_file()), default=0)
+    if jar.stat().st_mtime < newest:
+        raise RuntimeError("demo jar 比源码旧，请先重新 package")
+
+    def fetch(url, headers=None):
+        request = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, response.read().decode()
+        except urllib.error.HTTPError as failure:
+            return failure.code, failure.read().decode()
+        except Exception:
+            return 0, ""
+
+    def wait_for(url, expected, timeout=90):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status, body = fetch(url)
+            if status == expected:
+                return status, body
+            time.sleep(2)
+        return fetch(url)
+
+    values = secret_values()
+    env = {**os.environ,
+           "SPRING_PROFILES_ACTIVE": "signed",
+           "SERVER_PORT": "18085",
+           "RESILIO_NACOS_SERVER": "127.0.0.1:8848",
+           "RESILIO_NACOS_PASSWORD": values["nacos-reader-password"],
+           "RESILIO_SIGNING_PUBLIC_KEY": values["signing-public-key"],
+           "RESILIO_APP_TOKEN": values["app-token"],
+           "RESILIO_CONTROL_PLANE": "http://127.0.0.1:18080",
+           "RESILIO_LAST_GOOD_CACHE": "/tmp/resilio-signed-gate-last-good.json"}
+
+    # 反向断言：缺必需变量时不能静默回落。
+    negative_env = {k: v for k, v in os.environ.items()
+                    if not k.startswith("RESILIO_") and k != "SPRING_PROFILES_ACTIVE"}
+    negative = subprocess.run(["java", "-jar", str(jar), "--spring.profiles.active=signed"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=negative_env, timeout=120)
+    negative_ok = negative.returncode != 0 and "缺少环境变量" in (negative.stdout + negative.stderr)
+
+    process = None
+    evidence = {"negative": {"exit": negative.returncode, "ok": negative_ok}}
+    try:
+        with forwarding("nacos", ["8848:8848"]), forwarding("nacos", ["9848:9848"]), \
+                forwarding("control-plane", ["18080:8080"]):
+            process = subprocess.Popen(["java", "-jar", str(jar)], env=env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            health = wait_for("http://127.0.0.1:18085/actuator/health", 200, 60)
+            governed = wait_for("http://127.0.0.1:18085/api/demo/x", 200, 90)
+            mapped = fetch("http://127.0.0.1:18085/api/demo/mapped/1")
+            evidence["health"] = health[0]
+            evidence["governed"] = {"status": governed[0], "body": governed[1].strip()}
+            evidence["mapped"] = {"status": mapped[0], "body": mapped[1].strip()}
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+    checks = {
+        "missing_env_fails_fast": negative_ok,
+        "health_up": evidence.get("health") == 200,
+        "snapshot_applied": evidence["governed"]["status"] == 200
+                            and "governed" in evidence["governed"]["body"],
+        "snapshot_is_authoritative": evidence["mapped"]["status"] == 503
+                                     and "NO_POLICY" in evidence["mapped"]["body"],
+    }
+    report("signed-gate", {"checks": checks, "evidence": evidence})
+    print(json.dumps(evidence, ensure_ascii=False, indent=2))
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise SystemExit(f"signed 链路验收失败: {failed}（确认控制面已发布 demo-local 策略）")
+    print("SIGNED_GATE_OK 真实 Nacos：快照已验签并生效，且资源集合以快照为准。", flush=True)
+
+
 def assert_forwarded_for_contract():
     """X-Forwarded-For 信任的部署期校验。
 
@@ -865,7 +962,7 @@ def assert_forwarded_for_contract():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "middleware", "middleware-gate", "redis-gate",
-                                          "cluster-gate", "http-probe", "quota-clean", "demo-gate",
+                                          "cluster-gate", "http-probe", "quota-clean", "demo-gate", "signed-gate",
                                           "quota-gate", "deploy", "verify"))
     args = parser.parse_args()
     if args.action == "verify":
@@ -875,6 +972,7 @@ def main():
          "redis-gate": redis_gate, "cluster-gate": cluster_gate, "http-probe": http_probe,
          "quota-clean": quota_clean,
          "demo-gate": demo_gate,
+         "signed-gate": signed_gate,
          "quota-gate": quota_gate, "deploy": deploy}[args.action]()
 
 

@@ -351,7 +351,8 @@ export SPRING_PROFILES_ACTIVE=signed RESILIO_NACOS_SERVER=127.0.0.1:8848 \
 mvn -Pcontrol-plane -pl yakim-resilio-example-spring-mvc spring-boot:run
 ```
 
-实测行为（本仓库已验证）：应用启动后约 10s 快照生效，`GET /api/demo/x` 返回 200；同一进程里 `GET /api/demo/mapped/1` 返回 503 `NO_POLICY` —— 发布文档里没有 `demo.mapped`，**证明资源集合完全来自签名快照而不是本地配置**。快照未应用前所有声明资源都是 503 `NO_POLICY`（未就绪），不是配置错误。
+实测行为（已自动化）：`python scripts/local-integration.py signed-gate` 会自己起 8848/9848/18080 三个转发、拉起应用、断言四条：缺环境变量启动失败、健康 200、`GET /api/demo/x` 200、`GET /api/demo/mapped/1` 503 `NO_POLICY`。
+最后一条是关锤证据：发布文档里没有 `demo.mapped`，所以它被判 `NO_POLICY` —— **资源集合完全来自签名快照而不是本地配置**。快照未应用前所有声明资源都是 503（未就绪），不是配置错误。
 
 ### 6.5 控制面（环境变量，对应 `application.yml`）
 
@@ -450,7 +451,7 @@ python scripts/local-integration.py deploy           # 迁移、seed、控制面
 python scripts/local-integration.py verify           # 18 项发布闭环验收
 ```
 
-专项闸门：`redis-gate`（Lua/故障策略/EVALSHA）、`quota-gate`（PG+Redis 投影链）、`cluster-gate`（6 节点槽路由与主从切换）、`http-probe`（集群内真实拦截器 + 降级头）、`demo-gate`（集群内跑两个 Spring demo：准入/拒绝/fallback/降级头）、`quota-clean`（清配额状态键，默认只统计）。
+专项闸门：`redis-gate`（Lua/故障策略/EVALSHA）、`quota-gate`（PG+Redis 投影链）、`cluster-gate`（6 节点槽路由与主从切换）、`http-probe`（集群内真实拦截器 + 降级头）、`demo-gate`（集群内跑两个 Spring demo：准入/拒绝/fallback/降级头）、`signed-gate`（真实 Nacos 签名快照：订阅→验签→注册→生效，含缺配置快速失败）、`quota-clean`（清配额状态键，默认只统计）。
 
 脚本只操作带本项目 label 的资源；`deploy` 要求先过 `middleware-gate`，且拒绝部署比源码旧的 jar。
 
